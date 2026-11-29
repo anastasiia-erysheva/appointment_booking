@@ -1,9 +1,10 @@
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from appointment_booking.config import settings
 from appointment_booking.database import get_session
 from appointment_booking.models import Doctor, Slot, SlotStatus
 from appointment_booking.schemas import DoctorCreate, DoctorRead, SlotRead
@@ -62,15 +63,21 @@ async def get_doctor_slots(
     if only_free:
         stmt = stmt.where(
             Slot.status == SlotStatus.FREE,
-            Slot.start_time >= datetime.now(),
+            Slot.start_time >= datetime.now(timezone.utc),
         )
 
     if date_from is not None:
-        stmt = stmt.where(Slot.start_time >= datetime.combine(date_from, time.min))
+        stmt = stmt.where(
+            Slot.start_time
+            >= datetime.combine(date_from, time.min, tzinfo=settings.clinic_tz)
+        )
 
     if date_to is not None:
         next_day = date_to + timedelta(days=1)
-        stmt = stmt.where(Slot.start_time < datetime.combine(next_day, time.min))
+        stmt = stmt.where(
+            Slot.start_time
+            < datetime.combine(next_day, time.min, tzinfo=settings.clinic_tz)
+        )
 
     stmt = stmt.order_by(Slot.start_time.asc()).offset(offset).limit(limit)
     result = await session.execute(stmt)

@@ -107,8 +107,12 @@ class Slot(Base):
         ForeignKey("patients.patient_id"), nullable=True
     )
     room_number: Mapped[str] = mapped_column(String, nullable=False)
-    start_time: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-    end_time: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    start_time: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    end_time: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
     status: Mapped[SlotStatus] = mapped_column(
         Enum(SlotStatus, name="slot_status_enum"),
         default=SlotStatus.FREE,
