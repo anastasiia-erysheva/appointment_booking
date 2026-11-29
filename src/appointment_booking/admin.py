@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import secrets
 from typing import Any
 
@@ -169,6 +170,13 @@ class SlotAdmin(ModelView, model=Slot):
     async def on_model_change(
         self, data: dict[str, Any], model: Slot, is_created: bool, request: Request
     ) -> None:
+        for field in ("start_time", "end_time"):
+            dt = data.get(field)
+            if isinstance(dt, datetime) and dt.tzinfo is None:
+                dt_utc = dt.replace(tzinfo=timezone.utc)
+                data[field] = dt_utc
+                setattr(model, field, dt_utc)
+
         start_time = data.get("start_time") or model.start_time
         end_time = data.get("end_time") or model.end_time
         if start_time and end_time and end_time <= start_time:
