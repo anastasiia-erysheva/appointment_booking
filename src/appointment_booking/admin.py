@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import secrets
 from typing import Any
 
@@ -153,6 +154,29 @@ class SlotAdmin(ModelView, model=Slot):
     name_plural = "Slots"
     icon = "fa-solid fa-calendar-check"
 
+    column_labels = {
+        Slot.start_time: f"Start time ({settings.CLINIC_TIMEZONE})",
+        Slot.end_time: f"End time ({settings.CLINIC_TIMEZONE})",
+    }
+
+    @staticmethod
+    def _to_clinic_tz(value: datetime | None) -> datetime | None:
+        if value is not None and value.tzinfo is not None:
+            return value.astimezone(settings.clinic_tz)
+        return value
+
+    column_formatters = {
+        Slot.start_time: lambda m, a: SlotAdmin._to_clinic_tz(m.start_time),
+        Slot.end_time: lambda m, a: SlotAdmin._to_clinic_tz(m.end_time),
+    }
+    column_formatters_detail = column_formatters
+
+    async def get_form_data_for_edit(self, obj: Any) -> dict[str, Any]:
+        data = await super().get_form_data_for_edit(obj)
+        for field in ("start_time", "end_time"):
+            data[field] = self._to_clinic_tz(data.get(field))
+        return data
+
     @staticmethod
     def _normalize_status(raw_status: Any) -> SlotStatus | None:
         if isinstance(raw_status, SlotStatus):
@@ -169,6 +193,15 @@ class SlotAdmin(ModelView, model=Slot):
     async def on_model_change(
         self, data: dict[str, Any], model: Slot, is_created: bool, request: Request
     ) -> None:
+        for field in ("start_time", "end_time"):
+            dt = data.get(field)
+            if isinstance(dt, datetime):
+                # sqladmin отдаёт время из формы с tzinfo=UTC, хотя оператор ввёл
+                # часы клиники, поэтому подменяем пояс, а не конвертируем.
+                dt_utc = dt.replace(tzinfo=settings.clinic_tz).astimezone(timezone.utc)
+                data[field] = dt_utc
+                setattr(model, field, dt_utc)
+
         start_time = data.get("start_time") or model.start_time
         end_time = data.get("end_time") or model.end_time
         if start_time and end_time and end_time <= start_time:

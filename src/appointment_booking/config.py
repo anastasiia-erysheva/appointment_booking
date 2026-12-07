@@ -1,3 +1,5 @@
+from zoneinfo import ZoneInfo
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -11,6 +13,12 @@ class Settings(BaseSettings):
     ADMIN_USERNAME: str
     ADMIN_PASSWORD: str
     ADMIN_SECRET_KEY: str
+
+    CLINIC_TIMEZONE: str = "Europe/Moscow"
+
+    @property
+    def clinic_tz(self) -> ZoneInfo:
+        return ZoneInfo(self.CLINIC_TIMEZONE)
 
     @property
     def database_url(self) -> str:
