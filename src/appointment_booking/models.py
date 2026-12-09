@@ -1,8 +1,18 @@
 from datetime import datetime
 import enum
 
-from sqlalchemy import DateTime, Enum, ForeignKey, String, UniqueConstraint
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    Enum,
+    ForeignKey,
+    String,
+    UniqueConstraint,
+    column,
+    func,
+)
+from sqlalchemy.dialects.postgresql import ExcludeConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from appointment_booking.database import Base
 
@@ -93,7 +103,22 @@ class DoctorService(Base):
 class Slot(Base):
     __tablename__ = "slots"
     __table_args__ = (
-        UniqueConstraint("doctor_id", "start_time", name="uq_doctor_slot_time"),
+        CheckConstraint("end_time > start_time", name="ck_slot_time_order"),
+        CheckConstraint(
+            "btrim(room_number) <> ''", name="ck_slot_room_number_not_empty"
+        ),
+        ExcludeConstraint(
+            ("doctor_id", "="),
+            (func.tstzrange(column("start_time"), column("end_time"), "[)"), "&&"),
+            name="excl_slot_doctor_overlap",
+            using="gist",
+        ),
+        ExcludeConstraint(
+            (func.btrim(func.upper(column("room_number"))), "="),
+            (func.tstzrange(column("start_time"), column("end_time"), "[)"), "&&"),
+            name="excl_slot_room_overlap",
+            using="gist",
+        ),
     )
 
     slot_id: Mapped[int] = mapped_column(primary_key=True)
@@ -123,6 +148,12 @@ class Slot(Base):
     doctor: Mapped["Doctor"] = relationship(back_populates="slots")
     service: Mapped["Service | None"] = relationship(back_populates="slots")
     patient: Mapped["Patient | None"] = relationship(back_populates="slots")
+
+    @validates("room_number")
+    def _normalize_room_number(self, _key: str, value: str) -> str:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
 
     def __str__(self) -> str:
         status_label = self.status.value if self.status else SlotStatus.FREE.value
