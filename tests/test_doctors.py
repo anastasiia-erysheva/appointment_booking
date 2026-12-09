@@ -184,7 +184,10 @@ async def test_get_doctor_slots_not_found(client: AsyncClient) -> None:
     response = await client.get("/doctors/999/slots")
 
     assert response.status_code == 404
-    assert response.json()["detail"] == "Doctor not found"
+    assert response.json()["detail"] == {
+        "code": "not_found",
+        "message": "Doctor not found",
+    }
 
 
 async def test_get_doctor_slots_invalid_date_range(
@@ -199,7 +202,10 @@ async def test_get_doctor_slots_invalid_date_range(
     )
 
     assert response.status_code == 422
-    assert response.json()["detail"] == "date_from cannot be greater than date_to"
+    assert response.json()["detail"] == {
+        "code": "bad_request",
+        "message": "date_from cannot be greater than date_to",
+    }
 
 
 async def test_get_doctor_slots_returns_only_target_doctor_slots(
