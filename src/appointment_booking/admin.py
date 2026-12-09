@@ -1,10 +1,11 @@
 from datetime import datetime, timezone
 import secrets
-from typing import Any
+from typing import Any, NoReturn
 
 from fastapi import FastAPI
 from sqladmin import Admin, ModelView
 from sqladmin.authentication import AuthenticationBackend
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.requests import Request
 from wtforms import ValidationError
@@ -193,6 +194,17 @@ class SlotAdmin(ModelView, model=Slot):
     async def on_model_change(
         self, data: dict[str, Any], model: Slot, is_created: bool, request: Request
     ) -> None:
+        if "room_number" in data or model.room_number is not None:
+            raw_room = (
+                data["room_number"] if "room_number" in data else model.room_number
+            )
+            if isinstance(raw_room, str):
+                normalized_room = raw_room.strip().upper()
+                if not normalized_room:
+                    raise ValidationError("Room number cannot be empty.")
+                data["room_number"] = normalized_room
+                model.room_number = normalized_room
+
         for field in ("start_time", "end_time"):
             dt = data.get(field)
             if isinstance(dt, datetime):
@@ -239,6 +251,45 @@ class SlotAdmin(ModelView, model=Slot):
             model.status = status
             data["service"] = None
             model.service_id = None
+
+    _OVERLAP_ERROR_MESSAGES: dict[str, str] = {
+        "excl_slot_doctor_overlap": "Doctor already has a slot during this time.",
+        "excl_slot_room_overlap": "Room is already occupied during this time.",
+    }
+
+    @classmethod
+    def _handle_integrity_error(cls, exc: IntegrityError) -> NoReturn:
+        orig = exc.orig
+        pg_exc = getattr(orig, "__cause__", orig)
+        sqlstate = (
+            getattr(pg_exc, "sqlstate", None)
+            or getattr(orig, "sqlstate", None)
+            or getattr(orig, "pgcode", None)
+        )
+        if sqlstate == "23P01":
+            constraint_name = getattr(pg_exc, "constraint_name", None) or getattr(
+                orig, "constraint_name", None
+            )
+            message = cls._OVERLAP_ERROR_MESSAGES.get(
+                constraint_name,
+                "Slot overlaps with an existing slot.",
+            )
+            raise ValidationError(message) from exc
+        raise ValidationError("Failed to save slot") from exc
+
+    async def insert_model(self, request: Request, data: dict[str, Any]) -> Any:
+        try:
+            return await super().insert_model(request, data)
+        except IntegrityError as exc:
+            self._handle_integrity_error(exc)
+
+    async def update_model(
+        self, request: Request, pk: str, data: dict[str, Any]
+    ) -> Any:
+        try:
+            return await super().update_model(request, pk, data)
+        except IntegrityError as exc:
+            self._handle_integrity_error(exc)
 
 
 def setup_admin(app: FastAPI, engine: AsyncEngine) -> Admin:
