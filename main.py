@@ -14,6 +14,6 @@ app.include_router(bookings_router)
 setup_admin(app, engine)
 
 
-@app.get("/ping")
+@app.get("/ping", operation_id="ping")
 def ping():
     return {"status": "ok"}

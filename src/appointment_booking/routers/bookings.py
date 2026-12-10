@@ -132,7 +132,12 @@ async def _load_booking(session: AsyncSession, slot_id: int) -> Slot:
     return (await session.execute(stmt)).scalar_one()
 
 
-@router.post("", response_model=BookingRead, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=BookingRead,
+    status_code=status.HTTP_201_CREATED,
+    operation_id="createBooking",
+)
 async def create_booking(
     payload: BookingCreate,
     response: Response,
