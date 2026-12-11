@@ -27,12 +27,14 @@ async def _create_slot(
     duration_minutes: int = 30,
     room_number: str = "101",
     status: SlotStatus = SlotStatus.FREE,
+    duration: timedelta | None = None,
 ) -> Slot:
+    slot_duration = duration if duration is not None else timedelta(minutes=duration_minutes)
     slot = Slot(
         doctor_id=doctor_id,
         room_number=room_number,
         start_time=start_time,
-        end_time=start_time + timedelta(minutes=duration_minutes),
+        end_time=start_time + slot_duration,
         status=status,
     )
     db_session.add(slot)
@@ -222,7 +224,12 @@ async def test_get_doctor_slots_returns_only_target_doctor_slots(
     slot_early = await _create_slot(
         db_session, doctor_1.doctor_id, base_time + timedelta(hours=1)
     )
-    await _create_slot(db_session, doctor_2.doctor_id, base_time + timedelta(hours=1))
+    await _create_slot(
+        db_session,
+        doctor_2.doctor_id,
+        base_time + timedelta(hours=1),
+        room_number="102",
+    )
 
     response = await client.get(f"/doctors/{doctor_1.doctor_id}/slots")
 
@@ -300,6 +307,7 @@ async def test_get_doctor_slots_date_filters_and_boundaries(
         db_session,
         doctor.doctor_id,
         datetime.combine(day_before, time(23, 59, 59), tzinfo=settings.clinic_tz),
+        duration=timedelta(seconds=1),
     )
     slot_day_start = await _create_slot(
         db_session,
@@ -315,6 +323,7 @@ async def test_get_doctor_slots_date_filters_and_boundaries(
         db_session,
         doctor.doctor_id,
         datetime.combine(target_day, time(23, 59, 59), tzinfo=settings.clinic_tz),
+        duration=timedelta(seconds=1),
     )
     slot_after = await _create_slot(
         db_session,
