@@ -5,7 +5,7 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from appointment_booking.config import settings
-from appointment_booking.models import Doctor, Slot, SlotStatus
+from appointment_booking.models import Doctor, DoctorService, Service, Slot, SlotStatus
 
 
 async def _create_doctor(
@@ -41,6 +41,35 @@ async def _create_slot(
     await db_session.commit()
     await db_session.refresh(slot)
     return slot
+
+
+async def _create_service(
+    db_session: AsyncSession,
+    name: str = "Первичный приём",
+    duration_minutes: int = 30,
+    price: int = 2000,
+) -> Service:
+    service = Service(
+        name=name,
+        duration_minutes=duration_minutes,
+        price=price,
+    )
+    db_session.add(service)
+    await db_session.commit()
+    await db_session.refresh(service)
+    return service
+
+
+async def _link_doctor_service(
+    db_session: AsyncSession,
+    doctor_id: int,
+    service_id: int,
+) -> DoctorService:
+    link = DoctorService(doctor_id=doctor_id, service_id=service_id)
+    db_session.add(link)
+    await db_session.commit()
+    await db_session.refresh(link)
+    return link
 
 
 # --- POST /doctors ---
@@ -504,6 +533,9 @@ async def test_get_doctor_slots_only_free_false_with_date_range(
     ("doctor_id", "params"),
     [
         ("abc", {}),
+        ("0", {}),
+        ("-1", {}),
+        ("2147483648", {}),
         ("1", {"limit": 0}),
         ("1", {"limit": 101}),
         ("1", {"offset": -1}),
@@ -517,5 +549,94 @@ async def test_get_doctor_slots_invalid_query_or_path_params(
     params: dict[str, str | int],
 ) -> None:
     response = await client.get(f"/doctors/{doctor_id}/slots", params=params)
+
+    assert response.status_code == 422
+
+
+# --- GET /doctors/{doctor_id}/services ---
+
+
+async def test_get_doctor_services_returns_only_target_doctor_services(
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    doctor_1 = await _create_doctor(db_session, name="Иван Иванов", specialty="Терапевт")
+    doctor_2 = await _create_doctor(db_session, name="Пётр Петров", specialty="Хирург")
+
+    service_1 = await _create_service(
+        db_session, name="Первичный приём", duration_minutes=30, price=2000
+    )
+    service_2 = await _create_service(
+        db_session, name="Повторный приём", duration_minutes=20, price=1500
+    )
+    service_other = await _create_service(
+        db_session, name="Перевязка", duration_minutes=15, price=1000
+    )
+    await _create_service(
+        db_session, name="Непривязанная услуга", duration_minutes=45, price=3000
+    )
+
+    # Привязываем в обратном порядке, чтобы проверить сортировку по service_id
+    await _link_doctor_service(db_session, doctor_1.doctor_id, service_2.service_id)
+    await _link_doctor_service(db_session, doctor_1.doctor_id, service_1.service_id)
+    await _link_doctor_service(db_session, doctor_2.doctor_id, service_other.service_id)
+
+    response = await client.get(f"/doctors/{doctor_1.doctor_id}/services")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data == [
+        {
+            "service_id": service_1.service_id,
+            "name": "Первичный приём",
+            "duration_minutes": 30,
+            "price": 2000,
+        },
+        {
+            "service_id": service_2.service_id,
+            "name": "Повторный приём",
+            "duration_minutes": 20,
+            "price": 1500,
+        },
+    ]
+
+
+async def test_get_doctor_services_empty_for_existing_doctor(
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    doctor = await _create_doctor(db_session)
+    await _create_service(db_session, name="УЗИ", duration_minutes=30, price=2500)
+
+    response = await client.get(f"/doctors/{doctor.doctor_id}/services")
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+async def test_get_doctor_services_not_found(client: AsyncClient) -> None:
+    response = await client.get("/doctors/999/services")
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == {
+        "code": "not_found",
+        "message": "Doctor not found",
+    }
+
+
+@pytest.mark.parametrize(
+    "doctor_id",
+    [
+        "abc",
+        "0",
+        "-1",
+        "2147483648",
+    ],
+)
+async def test_get_doctor_services_invalid_doctor_id(
+    client: AsyncClient,
+    doctor_id: str,
+) -> None:
+    response = await client.get(f"/doctors/{doctor_id}/services")
 
     assert response.status_code == 422

@@ -1,15 +1,18 @@
 from datetime import date, datetime, time, timedelta, timezone
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from appointment_booking.config import settings
 from appointment_booking.database import get_session
-from appointment_booking.models import Doctor, Slot, SlotStatus
-from appointment_booking.schemas import DoctorCreate, DoctorRead, SlotRead
+from appointment_booking.models import Doctor, DoctorService, Service, Slot, SlotStatus
+from appointment_booking.schemas import DoctorCreate, DoctorRead, ServiceRead, SlotRead
 
 router = APIRouter(prefix="/doctors", tags=["doctors"])
+
+DoctorIdPath = Annotated[int, Path(..., ge=1, le=2_147_483_647)]
 
 
 @router.post(
@@ -46,7 +49,7 @@ async def get_doctors(
     operation_id="listDoctorSlots",
 )
 async def get_doctor_slots(
-    doctor_id: int,
+    doctor_id: DoctorIdPath,
     date_from: date | None = None,
     date_to: date | None = None,
     only_free: bool = True,
@@ -89,6 +92,32 @@ async def get_doctor_slots(
         )
 
     stmt = stmt.order_by(Slot.start_time.asc()).offset(offset).limit(limit)
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+@router.get(
+    "/{doctor_id}/services",
+    response_model=list[ServiceRead],
+    operation_id="listDoctorServices",
+)
+async def get_doctor_services(
+    doctor_id: DoctorIdPath,
+    session: AsyncSession = Depends(get_session),
+) -> list[Service]:
+    doctor = await session.get(Doctor, doctor_id)
+    if doctor is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Doctor not found",
+        )
+
+    stmt = (
+        select(Service)
+        .join(DoctorService, DoctorService.service_id == Service.service_id)
+        .where(DoctorService.doctor_id == doctor_id)
+        .order_by(Service.service_id)
+    )
     result = await session.execute(stmt)
     return list(result.scalars().all())
 

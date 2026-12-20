@@ -8,6 +8,7 @@ CAMEL_CASE_RE = re.compile(r"^[a-z][a-zA-Z0-9]*$")
 EXPECTED_OPERATION_IDS = {
     ("get", "/doctors"): "listDoctors",
     ("post", "/doctors"): "createDoctor",
+    ("get", "/doctors/{doctor_id}/services"): "listDoctorServices",
     ("get", "/doctors/{doctor_id}/slots"): "listDoctorSlots",
     ("post", "/bookings"): "createBooking",
     ("get", "/ping"): "ping",
