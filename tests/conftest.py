@@ -6,26 +6,17 @@ import sys
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
-from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 import appointment_booking.models  # noqa: F401
-from appointment_booking.config import settings
 from appointment_booking.database import Base, get_session
 from main import app
-
-TEST_DB_NAME = "appointment_booking_test"
-
-_base_url = make_url(settings.database_url)
-ADMIN_DATABASE_URL = _base_url.set(database="postgres").render_as_string(
-    hide_password=False
+from tests.db import (
+    ADMIN_DATABASE_URL,
+    TEST_DB_NAME,
+    test_engine,
+    test_session_maker,
 )
-TEST_DATABASE_URL = _base_url.set(database=TEST_DB_NAME).render_as_string(
-    hide_password=False
-)
-
-test_engine = create_async_engine(TEST_DATABASE_URL, echo=False)
-test_session_maker = async_sessionmaker(test_engine, expire_on_commit=False)
 
 
 @pytest.fixture(scope="session", autouse=True)
