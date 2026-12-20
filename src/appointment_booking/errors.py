@@ -12,6 +12,7 @@ class ErrorCode(str, Enum):
     # Booking-specific business errors
     SLOT_NOT_FOUND = "slot_not_found"
     SLOT_TAKEN = "slot_taken"
+    SLOT_NOT_BOOKED = "slot_not_booked"
     SLOT_IN_PAST = "slot_in_past"
     SERVICE_NOT_FOUND = "service_not_found"
     SERVICE_NOT_PROVIDED = "service_not_provided"
@@ -23,6 +24,7 @@ class ErrorCode(str, Enum):
     NOT_FOUND = "not_found"
     CONFLICT = "conflict"
     BAD_REQUEST = "bad_request"
+    INTERNAL_ERROR = "internal_error"
 
 
 class AppError(HTTPException):

@@ -97,6 +97,10 @@ class PatientRead(BaseModel):
     telephone: str
 
 
+class BookingCancel(BaseModel):
+    cancel_token: str = Field(min_length=1, max_length=128)
+
+
 class BookingRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -108,6 +112,7 @@ class BookingRead(BaseModel):
     start_time: datetime
     end_time: datetime
     status: SlotStatus
+    cancel_token: str | None = None
     doctor: DoctorRead
     service: ServiceRead
     patient: PatientRead

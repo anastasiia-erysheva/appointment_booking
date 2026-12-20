@@ -1,8 +1,10 @@
 from datetime import datetime, timedelta, timezone
+import secrets
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Path, Response, status
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -15,9 +17,16 @@ from appointment_booking.models import (
     Slot,
     SlotStatus,
 )
-from appointment_booking.schemas import BookingCreate, BookingRead
+from appointment_booking.schemas import (
+    BookingCancel,
+    BookingCreate,
+    BookingRead,
+    SlotRead,
+)
 
 router = APIRouter(prefix="/bookings", tags=["bookings"])
+
+SlotIdPath = Annotated[int, Path(..., ge=1, le=2_147_483_647)]
 
 
 def _email_conflict() -> AppError:
@@ -224,6 +233,7 @@ async def create_booking(
         slot.patient_id = patient.patient_id
         slot.service_id = payload.service_id
         slot.status = SlotStatus.BOOKED
+        slot.cancel_token = secrets.token_urlsafe(32)
         await session.commit()
     except IntegrityError as exc:
         await session.rollback()
@@ -241,3 +251,64 @@ async def create_booking(
         ) from exc
 
     return await _load_booking(session, slot.slot_id)
+
+
+@router.patch(
+    "/{slot_id}/cancel",
+    response_model=SlotRead,
+    status_code=status.HTTP_200_OK,
+    operation_id="cancelBooking",
+)
+async def cancel_booking(
+    slot_id: SlotIdPath,
+    payload: BookingCancel,
+    session: AsyncSession = Depends(get_session),
+) -> Slot:
+    """Cancel an existing booking and release the slot back to FREE."""
+    slot_stmt = select(Slot).where(Slot.slot_id == slot_id).with_for_update()
+    slot = (await session.execute(slot_stmt)).scalar_one_or_none()
+
+    if (
+        slot is None
+        or slot.cancel_token is None
+        or not secrets.compare_digest(slot.cancel_token, payload.cancel_token)
+    ):
+        raise AppError(
+            status.HTTP_404_NOT_FOUND,
+            ErrorCode.SLOT_NOT_FOUND,
+            "Slot not found",
+        )
+
+    if slot.status == SlotStatus.FREE and slot.patient_id is None:
+        # Idempotent retry: the booking with this cancel_token was already cancelled.
+        return slot
+
+    if slot.status != SlotStatus.BOOKED:
+        raise AppError(
+            status.HTTP_409_CONFLICT,
+            ErrorCode.SLOT_NOT_BOOKED,
+            "Slot is not booked",
+        )
+
+    if slot.start_time < datetime.now(timezone.utc):
+        raise AppError(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            ErrorCode.SLOT_IN_PAST,
+            "Cannot cancel a booking in the past",
+        )
+
+    try:
+        slot.status = SlotStatus.FREE
+        slot.patient_id = None
+        slot.service_id = None
+        await session.commit()
+    except SQLAlchemyError as exc:
+        await session.rollback()
+        raise AppError(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            ErrorCode.INTERNAL_ERROR,
+            "Failed to cancel booking",
+        ) from exc
+
+    await session.refresh(slot)
+    return slot
