@@ -1,5 +1,5 @@
-from datetime import datetime, timedelta, timezone
 import secrets
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Response, status
@@ -215,7 +215,7 @@ async def create_booking(
             "Slot is not available for booking",
         )
 
-    if slot.start_time < datetime.now(timezone.utc):
+    if slot.start_time < datetime.now(UTC):
         raise AppError(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
             ErrorCode.SLOT_IN_PAST,
@@ -290,7 +290,7 @@ async def cancel_booking(
             "Slot is not booked",
         )
 
-    if slot.start_time < datetime.now(timezone.utc):
+    if slot.start_time < datetime.now(UTC):
         raise AppError(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
             ErrorCode.SLOT_IN_PAST,

@@ -1,4 +1,4 @@
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import UTC, datetime, time, timedelta
 
 import pytest
 from httpx import AsyncClient
@@ -29,7 +29,9 @@ async def _create_slot(
     status: SlotStatus = SlotStatus.FREE,
     duration: timedelta | None = None,
 ) -> Slot:
-    slot_duration = duration if duration is not None else timedelta(minutes=duration_minutes)
+    slot_duration = (
+        duration if duration is not None else timedelta(minutes=duration_minutes)
+    )
     slot = Slot(
         doctor_id=doctor_id,
         room_number=room_number,
@@ -147,8 +149,12 @@ async def test_get_doctors_ordered_by_doctor_id(
     db_session: AsyncSession,
 ) -> None:
     first = await _create_doctor(db_session, name="Яковлев Яков", specialty="Хирург")
-    second = await _create_doctor(db_session, name="Абрамов Антон", specialty="Терапевт")
-    third = await _create_doctor(db_session, name="Морозов Максим", specialty="Невролог")
+    second = await _create_doctor(
+        db_session, name="Абрамов Антон", specialty="Терапевт"
+    )
+    third = await _create_doctor(
+        db_session, name="Морозов Максим", specialty="Невролог"
+    )
 
     response = await client.get("/doctors")
 
@@ -243,9 +249,11 @@ async def test_get_doctor_slots_returns_only_target_doctor_slots(
     client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
-    doctor_1 = await _create_doctor(db_session, name="Иван Иванов", specialty="Терапевт")
+    doctor_1 = await _create_doctor(
+        db_session, name="Иван Иванов", specialty="Терапевт"
+    )
     doctor_2 = await _create_doctor(db_session, name="Пётр Петров", specialty="Хирург")
-    base_time = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=1)
+    base_time = datetime.now(UTC).replace(microsecond=0) + timedelta(days=1)
 
     slot_late = await _create_slot(
         db_session, doctor_1.doctor_id, base_time + timedelta(hours=2)
@@ -273,7 +281,7 @@ async def test_get_doctor_slots_only_free_filter(
     db_session: AsyncSession,
 ) -> None:
     doctor = await _create_doctor(db_session)
-    now = datetime.now(timezone.utc).replace(microsecond=0)
+    now = datetime.now(UTC).replace(microsecond=0)
 
     past_free = await _create_slot(
         db_session,
@@ -404,7 +412,7 @@ async def test_get_doctor_slots_pagination(
     db_session: AsyncSession,
 ) -> None:
     doctor = await _create_doctor(db_session)
-    base_time = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=2)
+    base_time = datetime.now(UTC).replace(microsecond=0) + timedelta(days=2)
 
     slots = [
         await _create_slot(
@@ -443,7 +451,7 @@ async def test_get_doctor_slots_response_structure(
     db_session: AsyncSession,
 ) -> None:
     doctor = await _create_doctor(db_session)
-    start_time = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=1)
+    start_time = datetime.now(UTC).replace(microsecond=0) + timedelta(days=1)
     slot = await _create_slot(
         db_session,
         doctor.doctor_id,
@@ -560,7 +568,9 @@ async def test_get_doctor_services_returns_only_target_doctor_services(
     client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
-    doctor_1 = await _create_doctor(db_session, name="Иван Иванов", specialty="Терапевт")
+    doctor_1 = await _create_doctor(
+        db_session, name="Иван Иванов", specialty="Терапевт"
+    )
     doctor_2 = await _create_doctor(db_session, name="Пётр Петров", specialty="Хирург")
 
     service_1 = await _create_service(

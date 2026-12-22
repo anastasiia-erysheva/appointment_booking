@@ -28,7 +28,9 @@ async def test_openapi_explicit_camel_case_operation_ids(client: AsyncClient) ->
             if method.lower() not in HTTP_METHODS:
                 continue
             operation_id = operation.get("operationId")
-            assert operation_id is not None, f"Missing operationId for {method.upper()} {path}"
+            assert operation_id is not None, (
+                f"Missing operationId for {method.upper()} {path}"
+            )
             assert "_" not in operation_id, (
                 f"Auto-generated or snake_case operationId {operation_id!r} "
                 f"for {method.upper()} {path}"

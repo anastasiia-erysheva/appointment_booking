@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient, Response
@@ -42,7 +42,7 @@ async def _create_slot(
     status: SlotStatus = SlotStatus.FREE,
     duration_minutes: int = 30,
 ) -> Slot:
-    start = start_time or datetime.now(timezone.utc) + timedelta(days=1)
+    start = start_time or datetime.now(UTC) + timedelta(days=1)
     slot = Slot(
         doctor_id=doctor_id,
         room_number=room_number,
@@ -143,7 +143,7 @@ async def test_create_booking_reuses_existing_patient(
     slot_2 = await _create_slot(
         db_session,
         doctor.doctor_id,
-        start_time=datetime.now(timezone.utc) + timedelta(days=2),
+        start_time=datetime.now(UTC) + timedelta(days=2),
         room_number="102",
     )
 
@@ -206,9 +206,7 @@ async def test_create_booking_slot_not_found(
 ) -> None:
     _, service = await _create_doctor_with_service(db_session)
 
-    response = await client.post(
-        "/bookings", json=_payload(999999, service.service_id)
-    )
+    response = await client.post("/bookings", json=_payload(999999, service.service_id))
 
     assert response.status_code == 404
     assert _error(response) == {
@@ -224,7 +222,7 @@ async def test_create_booking_slot_in_past(
     slot = await _create_slot(
         db_session,
         doctor.doctor_id,
-        start_time=datetime.now(timezone.utc) - timedelta(hours=1),
+        start_time=datetime.now(UTC) - timedelta(hours=1),
     )
 
     response = await client.post(
@@ -424,7 +422,7 @@ async def test_concurrent_bookings_same_new_patient_different_slots(
     slot_2 = await _create_slot(
         db_session,
         doctor.doctor_id,
-        start_time=datetime.now(timezone.utc) + timedelta(days=2),
+        start_time=datetime.now(UTC) + timedelta(days=2),
         room_number="102",
     )
 
@@ -503,7 +501,7 @@ async def test_create_booking_idempotent_retry_for_past_slot(
     slot = await _create_slot(
         db_session,
         doctor.doctor_id,
-        start_time=datetime.now(timezone.utc) - timedelta(hours=1),
+        start_time=datetime.now(UTC) - timedelta(hours=1),
         status=SlotStatus.BOOKED,
     )
     slot.patient_id = patient.patient_id
@@ -583,7 +581,7 @@ async def test_create_booking_updates_changed_email_and_telegram(
     slot_2 = await _create_slot(
         db_session,
         doctor.doctor_id,
-        start_time=datetime.now(timezone.utc) + timedelta(days=2),
+        start_time=datetime.now(UTC) + timedelta(days=2),
         room_number="102",
     )
 
@@ -619,7 +617,7 @@ async def test_create_booking_does_not_wipe_contacts_with_none(
     slot_2 = await _create_slot(
         db_session,
         doctor.doctor_id,
-        start_time=datetime.now(timezone.utc) + timedelta(days=2),
+        start_time=datetime.now(UTC) + timedelta(days=2),
         room_number="102",
     )
 
@@ -689,7 +687,11 @@ async def test_create_booking_contact_update_conflicts_with_other_patient(
 
 @pytest.mark.parametrize(
     "telephone",
-    ["+90.555.123.45.67", "+90\u00a0555\u00a0123\u00a045\u00a067", "+90 (555) 123-45-67"],
+    [
+        "+90.555.123.45.67",
+        "+90\u00a0555\u00a0123\u00a045\u00a067",
+        "+90 (555) 123-45-67",
+    ],
 )
 async def test_create_booking_normalizes_telephone_separators(
     client: AsyncClient, db_session: AsyncSession, telephone: str
@@ -819,7 +821,7 @@ async def test_create_booking_updates_patient_name_on_repeat_booking(
     slot_2 = await _create_slot(
         db_session,
         doctor.doctor_id,
-        start_time=datetime.now(timezone.utc) + timedelta(days=2),
+        start_time=datetime.now(UTC) + timedelta(days=2),
         room_number="102",
     )
 
@@ -1016,7 +1018,7 @@ async def test_cancel_booking_slot_in_past(
     slot = await _create_slot(
         db_session,
         doctor.doctor_id,
-        start_time=datetime.now(timezone.utc) - timedelta(hours=1),
+        start_time=datetime.now(UTC) - timedelta(hours=1),
         status=SlotStatus.BOOKED,
     )
     slot.patient_id = patient.patient_id
