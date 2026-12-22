@@ -1,5 +1,5 @@
-from datetime import datetime
 import enum
+from datetime import datetime
 
 from sqlalchemy import (
     CheckConstraint,
@@ -135,9 +135,7 @@ class Slot(Base):
     start_time: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
-    end_time: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False
-    )
+    end_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     status: Mapped[SlotStatus] = mapped_column(
         Enum(SlotStatus, name="slot_status_enum"),
         default=SlotStatus.FREE,
@@ -161,4 +159,3 @@ class Slot(Base):
         if self.start_time:
             return f"Slot #{self.slot_id} ({self.start_time:%Y-%m-%d %H:%M}, {status_label})"
         return f"Slot #{self.slot_id} ({status_label})"
-

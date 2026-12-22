@@ -1,5 +1,5 @@
 from collections.abc import AsyncGenerator
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from fastapi import FastAPI
@@ -23,12 +23,12 @@ from tests.db import test_engine
 
 
 def _utc(hour: int, minute: int = 0) -> datetime:
-    return datetime(2026, 12, 10, hour, minute, tzinfo=timezone.utc)
+    return datetime(2026, 12, 10, hour, minute, tzinfo=UTC)
 
 
 def _clinic_to_utc(hour: int, minute: int = 0) -> datetime:
     return datetime(2026, 12, 10, hour, minute, tzinfo=settings.clinic_tz).astimezone(
-        timezone.utc
+        UTC
     )
 
 

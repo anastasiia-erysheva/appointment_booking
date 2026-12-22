@@ -1,5 +1,5 @@
-from datetime import datetime, timezone
 import secrets
+from datetime import UTC, datetime
 from typing import Any, NoReturn
 
 from fastapi import FastAPI
@@ -211,7 +211,7 @@ class SlotAdmin(ModelView, model=Slot):
             if isinstance(dt, datetime):
                 # sqladmin отдаёт время из формы с tzinfo=UTC, хотя оператор ввёл
                 # часы клиники, поэтому подменяем пояс, а не конвертируем.
-                dt_utc = dt.replace(tzinfo=settings.clinic_tz).astimezone(timezone.utc)
+                dt_utc = dt.replace(tzinfo=settings.clinic_tz).astimezone(UTC)
                 data[field] = dt_utc
                 setattr(model, field, dt_utc)
 

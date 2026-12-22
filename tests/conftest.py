@@ -1,7 +1,7 @@
-from collections.abc import AsyncGenerator
 import os
 import subprocess
 import sys
+from collections.abc import AsyncGenerator
 
 import pytest
 from httpx import ASGITransport, AsyncClient

@@ -1,4 +1,4 @@
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
@@ -75,7 +75,7 @@ async def get_doctor_slots(
     if only_free:
         stmt = stmt.where(
             Slot.status == SlotStatus.FREE,
-            Slot.start_time >= datetime.now(timezone.utc),
+            Slot.start_time >= datetime.now(UTC),
         )
 
     if date_from is not None:
@@ -120,4 +120,3 @@ async def get_doctor_services(
     )
     result = await session.execute(stmt)
     return list(result.scalars().all())
-
