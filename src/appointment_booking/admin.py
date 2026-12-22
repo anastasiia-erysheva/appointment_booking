@@ -151,6 +151,7 @@ class SlotAdmin(ModelView, model=Slot):
         Slot.end_time,
         Slot.status,
     ]
+    form_excluded_columns = [Slot.cancel_token]
     name = "Slot"
     name_plural = "Slots"
     icon = "fa-solid fa-calendar-check"

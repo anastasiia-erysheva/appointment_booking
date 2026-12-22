@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from httpx import AsyncClient, Response
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from appointment_booking.models import (
@@ -130,6 +130,9 @@ async def test_create_booking_success(
     assert slot.status == SlotStatus.BOOKED
     assert slot.patient_id == patient.patient_id
     assert slot.service_id == service.service_id
+    assert isinstance(body["cancel_token"], str)
+    assert len(body["cancel_token"]) >= 32
+    assert slot.cancel_token == body["cancel_token"]
 
 
 async def test_create_booking_reuses_existing_patient(
@@ -835,3 +838,282 @@ async def test_create_booking_updates_patient_name_on_repeat_booking(
     patient = (await db_session.execute(select(Patient))).scalar_one()
     await db_session.refresh(patient)
     assert patient.name == "Anna Petrova"
+
+
+# --- PATCH /bookings/{slot_id}/cancel ---
+
+
+async def test_cancel_booking_success_and_regenerates_token_on_rebooking(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    doctor, service = await _create_doctor_with_service(db_session)
+    slot = await _create_slot(db_session, doctor.doctor_id)
+
+    booked = await client.post(
+        "/bookings", json=_payload(slot.slot_id, service.service_id)
+    )
+    assert booked.status_code == 201
+    first_token = booked.json()["cancel_token"]
+    assert first_token
+
+    response = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel",
+        json={"cancel_token": first_token},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body == {
+        "slot_id": slot.slot_id,
+        "doctor_id": doctor.doctor_id,
+        "room_number": "101",
+        "start_time": body["start_time"],
+        "end_time": body["end_time"],
+        "status": "free",
+    }
+
+    await db_session.refresh(slot)
+    assert slot.status == SlotStatus.FREE
+    assert slot.patient_id is None
+    assert slot.service_id is None
+    assert await _count_patients(db_session) == 1
+
+    # Released slot can be booked again by another patient with a brand new token.
+    rebooked = await client.post(
+        "/bookings",
+        json=_payload(slot.slot_id, service.service_id, telephone="+4915123456789"),
+    )
+    assert rebooked.status_code == 201
+    second_token = rebooked.json()["cancel_token"]
+    assert second_token
+    assert second_token != first_token
+
+    # The previous patient's token can no longer cancel the new booking.
+    stale_cancel = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel",
+        json={"cancel_token": first_token},
+    )
+    assert stale_cancel.status_code == 404
+    assert _error(stale_cancel) == {
+        "code": "slot_not_found",
+        "message": "Slot not found",
+    }
+
+
+async def test_cancel_booking_wrong_token_returns_404(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    doctor, service = await _create_doctor_with_service(db_session)
+    slot = await _create_slot(db_session, doctor.doctor_id)
+
+    booked = await client.post(
+        "/bookings", json=_payload(slot.slot_id, service.service_id)
+    )
+    assert booked.status_code == 201
+
+    response = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel",
+        json={"cancel_token": "wrong-token"},
+    )
+
+    assert response.status_code == 404
+    assert _error(response) == {
+        "code": "slot_not_found",
+        "message": "Slot not found",
+    }
+    await db_session.refresh(slot)
+    assert slot.status == SlotStatus.BOOKED
+
+
+async def test_cancel_booking_slot_not_found(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    response = await client.patch(
+        "/bookings/999999/cancel", json={"cancel_token": "any-token"}
+    )
+
+    assert response.status_code == 404
+    assert _error(response) == {
+        "code": "slot_not_found",
+        "message": "Slot not found",
+    }
+
+
+async def test_cancel_booking_free_slot_without_token_returns_404(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    doctor, _ = await _create_doctor_with_service(db_session)
+    slot = await _create_slot(db_session, doctor.doctor_id, status=SlotStatus.FREE)
+
+    response = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel",
+        json={"cancel_token": "some-token"},
+    )
+
+    assert response.status_code == 404
+    assert _error(response) == {
+        "code": "slot_not_found",
+        "message": "Slot not found",
+    }
+    await db_session.refresh(slot)
+    assert slot.status == SlotStatus.FREE
+
+
+async def test_cancel_booking_unavailable_slot_returns_conflict(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    doctor, _ = await _create_doctor_with_service(db_session)
+    slot = await _create_slot(
+        db_session, doctor.doctor_id, status=SlotStatus.UNAVAILABLE
+    )
+    slot.cancel_token = "valid-token"
+    await db_session.commit()
+
+    response = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel",
+        json={"cancel_token": "valid-token"},
+    )
+
+    assert response.status_code == 409
+    assert _error(response) == {
+        "code": "slot_not_booked",
+        "message": "Slot is not booked",
+    }
+    await db_session.refresh(slot)
+    assert slot.status == SlotStatus.UNAVAILABLE
+
+
+async def test_cancel_booking_repeated_cancel_is_idempotent(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    doctor, service = await _create_doctor_with_service(db_session)
+    slot = await _create_slot(db_session, doctor.doctor_id)
+
+    booked = await client.post(
+        "/bookings", json=_payload(slot.slot_id, service.service_id)
+    )
+    token = booked.json()["cancel_token"]
+
+    first = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel", json={"cancel_token": token}
+    )
+    second = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel", json={"cancel_token": token}
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.json() == first.json()
+
+
+async def test_cancel_booking_slot_in_past(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    doctor, service = await _create_doctor_with_service(db_session)
+    patient = Patient(name="Anna Ivanova", telephone=PHONE)
+    db_session.add(patient)
+    await db_session.flush()
+    slot = await _create_slot(
+        db_session,
+        doctor.doctor_id,
+        start_time=datetime.now(timezone.utc) - timedelta(hours=1),
+        status=SlotStatus.BOOKED,
+    )
+    slot.patient_id = patient.patient_id
+    slot.service_id = service.service_id
+    slot.cancel_token = "past-slot-token"
+    await db_session.commit()
+
+    response = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel",
+        json={"cancel_token": "past-slot-token"},
+    )
+
+    assert response.status_code == 422
+    assert _error(response) == {
+        "code": "slot_in_past",
+        "message": "Cannot cancel a booking in the past",
+    }
+    await db_session.refresh(slot)
+    assert slot.status == SlotStatus.BOOKED
+    assert slot.patient_id == patient.patient_id
+    assert slot.service_id == service.service_id
+
+
+@pytest.mark.parametrize("raw_slot_id", ["abc", "0", "-1", "2147483648"])
+async def test_cancel_booking_invalid_slot_id(
+    client: AsyncClient, raw_slot_id: str
+) -> None:
+    response = await client.patch(
+        f"/bookings/{raw_slot_id}/cancel", json={"cancel_token": "any-token"}
+    )
+
+    assert response.status_code == 422
+    assert isinstance(response.json()["detail"], list)
+
+
+@pytest.mark.parametrize("payload", [{}, {"cancel_token": ""}])
+async def test_cancel_booking_invalid_token_payload(
+    client: AsyncClient, payload: dict
+) -> None:
+    response = await client.patch("/bookings/1/cancel", json=payload)
+
+    assert response.status_code == 422
+    assert isinstance(response.json()["detail"], list)
+
+
+async def test_concurrent_cancel_same_slot(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    doctor, service = await _create_doctor_with_service(db_session)
+    slot = await _create_slot(db_session, doctor.doctor_id)
+    booked = await client.post(
+        "/bookings", json=_payload(slot.slot_id, service.service_id)
+    )
+    assert booked.status_code == 201
+    token = booked.json()["cancel_token"]
+
+    responses = await asyncio.gather(
+        client.patch(f"/bookings/{slot.slot_id}/cancel", json={"cancel_token": token}),
+        client.patch(f"/bookings/{slot.slot_id}/cancel", json={"cancel_token": token}),
+    )
+
+    assert [r.status_code for r in responses] == [200, 200]
+    assert responses[0].json() == responses[1].json()
+    await db_session.refresh(slot)
+    assert slot.status == SlotStatus.FREE
+    assert slot.patient_id is None
+    assert slot.service_id is None
+
+
+async def test_cancel_booking_commit_error_returns_500_and_rolls_back(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    doctor, service = await _create_doctor_with_service(db_session)
+    slot = await _create_slot(db_session, doctor.doctor_id)
+    booked = await client.post(
+        "/bookings", json=_payload(slot.slot_id, service.service_id)
+    )
+    assert booked.status_code == 201
+    token = booked.json()["cancel_token"]
+
+    async def fail_commit(self: AsyncSession) -> None:
+        raise SQLAlchemyError("database connection lost")
+
+    monkeypatch.setattr(AsyncSession, "commit", fail_commit)
+
+    response = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel", json={"cancel_token": token}
+    )
+
+    assert response.status_code == 500
+    assert _error(response) == {
+        "code": "internal_error",
+        "message": "Failed to cancel booking",
+    }
+    await db_session.refresh(slot)
+    assert slot.status == SlotStatus.BOOKED
+    assert slot.patient_id is not None
+    assert slot.service_id == service.service_id

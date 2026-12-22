@@ -144,6 +144,7 @@ class Slot(Base):
         server_default=SlotStatus.FREE.name,
         nullable=False,
     )
+    cancel_token: Mapped[str | None] = mapped_column(String, nullable=True)
 
     doctor: Mapped["Doctor"] = relationship(back_populates="slots")
     service: Mapped["Service | None"] = relationship(back_populates="slots")

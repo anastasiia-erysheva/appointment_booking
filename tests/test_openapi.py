@@ -11,6 +11,7 @@ EXPECTED_OPERATION_IDS = {
     ("get", "/doctors/{doctor_id}/services"): "listDoctorServices",
     ("get", "/doctors/{doctor_id}/slots"): "listDoctorSlots",
     ("post", "/bookings"): "createBooking",
+    ("patch", "/bookings/{slot_id}/cancel"): "cancelBooking",
     ("get", "/ping"): "ping",
 }
 
