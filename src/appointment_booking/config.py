@@ -16,6 +16,9 @@ class Settings(BaseSettings):
 
     CLINIC_TIMEZONE: str = "Europe/Moscow"
 
+    BOT_TOKEN: str | None = None
+    API_BASE_URL: str = "http://127.0.0.1:8000"
+
     @property
     def clinic_tz(self) -> ZoneInfo:
         return ZoneInfo(self.CLINIC_TIMEZONE)
