@@ -1,3 +1,7 @@
+import itertools
+from collections import OrderedDict
+from functools import partial
+
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
@@ -12,22 +16,36 @@ from appointment_booking.bot.api_client import ApiClientError, BookingApiClient,
 
 DOCTORS_PER_PAGE = 10
 DOCTORS_PAGE_PREFIX = "doctors_page:"
+_MAX_TRACKED_MESSAGES = 1000
+
+
+class PageNavigationTracker:
+    """Tracks the latest page navigation request per (chat_id, message_id)."""
+
+    def __init__(self, *, max_entries: int = _MAX_TRACKED_MESSAGES) -> None:
+        self._counter = itertools.count(1)
+        self._latest: OrderedDict[tuple[int, int], int] = OrderedDict()
+        self._max_entries = max_entries
+
+    def next_token(self, message_key: tuple[int, int]) -> int:
+        token = next(self._counter)
+        self._latest[message_key] = token
+        self._latest.move_to_end(message_key)
+        while len(self._latest) > self._max_entries:
+            self._latest.popitem(last=False)
+        return token
+
+    def is_latest(self, message_key: tuple[int, int], token: int) -> bool:
+        return self._latest.get(message_key) == token
 
 
 def build_doctors_keyboard(
     doctors: list[Doctor],
     *,
     page: int = 0,
-    page_size: int = DOCTORS_PER_PAGE,
+    has_next: bool = False,
 ) -> InlineKeyboardMarkup:
-    if page_size < 1:
-        raise ValueError("page_size must be at least 1")
-
-    total_pages = max(1, (len(doctors) + page_size - 1) // page_size)
-    current_page = max(0, min(page, total_pages - 1))
-    start = current_page * page_size
-    page_doctors = doctors[start : start + page_size]
-
+    current_page = max(0, page)
     buttons = [
         [
             InlineKeyboardButton(
@@ -35,34 +53,36 @@ def build_doctors_keyboard(
                 callback_data=f"doctor:{doctor.doctor_id}",
             )
         ]
-        for doctor in page_doctors
+        for doctor in doctors[:DOCTORS_PER_PAGE]
     ]
 
-    if total_pages > 1:
-        nav_row: list[InlineKeyboardButton] = []
-        if current_page > 0:
-            nav_row.append(
-                InlineKeyboardButton(
-                    text="Previous",
-                    callback_data=f"{DOCTORS_PAGE_PREFIX}{current_page - 1}",
-                )
+    nav_row: list[InlineKeyboardButton] = []
+    if current_page > 0:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="Previous",
+                callback_data=f"{DOCTORS_PAGE_PREFIX}{current_page - 1}",
             )
-        if current_page < total_pages - 1:
-            nav_row.append(
-                InlineKeyboardButton(
-                    text="Next",
-                    callback_data=f"{DOCTORS_PAGE_PREFIX}{current_page + 1}",
-                )
+        )
+    if has_next:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="Next",
+                callback_data=f"{DOCTORS_PAGE_PREFIX}{current_page + 1}",
             )
-        if nav_row:
-            buttons.append(nav_row)
+        )
+    if nav_row:
+        buttons.append(nav_row)
 
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 async def cmd_start(message: Message, api_client: BookingApiClient) -> None:
     try:
-        doctors = await api_client.get_doctors()
+        items = await api_client.get_doctors_page(
+            limit=DOCTORS_PER_PAGE + 1,
+            offset=0,
+        )
     except ApiClientError:
         await message.answer(
             "Sorry, the clinic service is temporarily unavailable. "
@@ -70,51 +90,80 @@ async def cmd_start(message: Message, api_client: BookingApiClient) -> None:
         )
         return
 
-    if not doctors:
+    if not items:
         await message.answer(
             "Welcome! There are currently no doctors available for booking."
         )
         return
 
+    has_next = len(items) > DOCTORS_PER_PAGE
     await message.answer(
         "Welcome to the clinic booking bot! Please choose a doctor:",
-        reply_markup=build_doctors_keyboard(doctors, page=0),
+        reply_markup=build_doctors_keyboard(
+            items[:DOCTORS_PER_PAGE],
+            page=0,
+            has_next=has_next,
+        ),
     )
 
 
 async def on_doctors_page(
     callback: CallbackQuery,
     api_client: BookingApiClient,
+    *,
+    nav_tracker: PageNavigationTracker,
 ) -> None:
+    await callback.answer()
+
     raw_page = (callback.data or "").removeprefix(DOCTORS_PAGE_PREFIX)
     try:
-        page = int(raw_page)
+        page = max(0, int(raw_page))
     except ValueError:
-        await callback.answer()
         return
 
-    try:
-        doctors = await api_client.get_doctors()
-    except ApiClientError:
-        await callback.answer(
-            "Clinic service is temporarily unavailable. Please try again later.",
-            show_alert=True,
-        )
-        return
-
-    await callback.answer()
     if not isinstance(callback.message, Message):
         return
 
-    if not doctors:
+    message_key = (callback.message.chat.id, callback.message.message_id)
+    request_token = nav_tracker.next_token(message_key)
+
+    try:
+        items = await api_client.get_doctors_page(
+            limit=DOCTORS_PER_PAGE + 1,
+            offset=page * DOCTORS_PER_PAGE,
+        )
+        if not items and page > 0:
+            page = 0
+            items = await api_client.get_doctors_page(
+                limit=DOCTORS_PER_PAGE + 1,
+                offset=0,
+            )
+    except ApiClientError:
+        if not nav_tracker.is_latest(message_key, request_token):
+            return
+        await callback.message.answer(
+            "Sorry, the clinic service is temporarily unavailable. "
+            "Please try again later."
+        )
+        return
+
+    if not nav_tracker.is_latest(message_key, request_token):
+        return
+
+    if not items:
         await callback.message.edit_text(
             "There are currently no doctors available for booking."
         )
         return
 
+    has_next = len(items) > DOCTORS_PER_PAGE
     try:
         await callback.message.edit_reply_markup(
-            reply_markup=build_doctors_keyboard(doctors, page=page)
+            reply_markup=build_doctors_keyboard(
+                items[:DOCTORS_PER_PAGE],
+                page=page,
+                has_next=has_next,
+            )
         )
     except TelegramBadRequest as exc:
         if "message is not modified" not in str(exc).lower():
@@ -131,9 +180,10 @@ async def on_doctor_selected(callback: CallbackQuery) -> None:
 
 def build_booking_router() -> Router:
     router = Router(name="booking")
+    nav_tracker = PageNavigationTracker()
     router.message.register(cmd_start, CommandStart())
     router.callback_query.register(
-        on_doctors_page,
+        partial(on_doctors_page, nav_tracker=nav_tracker),
         F.data.startswith(DOCTORS_PAGE_PREFIX),
     )
     router.callback_query.register(on_doctor_selected, F.data.startswith("doctor:"))

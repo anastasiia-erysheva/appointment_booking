@@ -13,7 +13,7 @@ async def run_bot() -> None:
     if not token:
         raise RuntimeError(
             "BOT_TOKEN is not configured. "
-            "Set BOT_TOKEN in your .env file before starting the bot."
+            "Set BOT_TOKEN in your .env.bot file or environment before starting the bot."
         )
 
     bot = Bot(token=token)

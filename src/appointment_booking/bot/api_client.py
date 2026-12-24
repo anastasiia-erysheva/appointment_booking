@@ -51,29 +51,24 @@ class BookingApiClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def get_doctors(
+    async def get_doctors_page(
         self,
         *,
-        page_size: int = DEFAULT_DOCTORS_PAGE_SIZE,
+        limit: int,
+        offset: int = 0,
     ) -> list[Doctor]:
-        if page_size < 1:
-            raise ValueError("page_size must be at least 1")
-
-        doctors: list[Doctor] = []
-        offset = 0
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        if offset < 0:
+            raise ValueError("offset must be non-negative")
 
         try:
-            while True:
-                response = await self._client.get(
-                    "/doctors",
-                    params={"limit": page_size, "offset": offset},
-                )
-                response.raise_for_status()
-                page = _DOCTORS_ADAPTER.validate_python(response.json())
-                doctors.extend(page)
-                if len(page) < page_size:
-                    break
-                offset += len(page)
+            response = await self._client.get(
+                "/doctors",
+                params={"limit": limit, "offset": offset},
+            )
+            response.raise_for_status()
+            return _DOCTORS_ADAPTER.validate_python(response.json())
         except httpx.HTTPStatusError as exc:
             logger.warning(
                 "Backend returned HTTP %s for GET /doctors",
@@ -88,5 +83,23 @@ class BookingApiClient:
             raise ApiClientError(
                 "Received an unexpected response from the backend."
             ) from exc
+
+    async def get_doctors(
+        self,
+        *,
+        page_size: int = DEFAULT_DOCTORS_PAGE_SIZE,
+    ) -> list[Doctor]:
+        if page_size < 1:
+            raise ValueError("page_size must be at least 1")
+
+        doctors: list[Doctor] = []
+        offset = 0
+
+        while True:
+            page = await self.get_doctors_page(limit=page_size, offset=offset)
+            doctors.extend(page)
+            if len(page) < page_size:
+                break
+            offset += len(page)
 
         return doctors

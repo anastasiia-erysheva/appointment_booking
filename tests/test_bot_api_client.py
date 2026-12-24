@@ -4,6 +4,47 @@ import pytest
 from appointment_booking.bot.api_client import ApiClientError, BookingApiClient, Doctor
 
 
+async def test_get_doctors_page_success() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/doctors"
+        assert request.url.params["limit"] == "11"
+        assert request.url.params["offset"] == "10"
+        return httpx.Response(
+            status_code=200,
+            json=[
+                {
+                    "doctor_id": 11,
+                    "name": "Alice Smith",
+                    "specialty": "Cardiologist",
+                },
+            ],
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with BookingApiClient(
+        base_url="http://test-api",
+        transport=transport,
+    ) as api_client:
+        doctors = await api_client.get_doctors_page(limit=11, offset=10)
+
+    assert doctors == [
+        Doctor(doctor_id=11, name="Alice Smith", specialty="Cardiologist"),
+    ]
+
+
+async def test_get_doctors_page_invalid_args() -> None:
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=[]))
+    async with BookingApiClient(
+        base_url="http://test-api",
+        transport=transport,
+    ) as api_client:
+        with pytest.raises(ValueError, match="limit"):
+            await api_client.get_doctors_page(limit=0)
+        with pytest.raises(ValueError, match="offset"):
+            await api_client.get_doctors_page(limit=10, offset=-1)
+
+
 async def test_get_doctors_success() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
