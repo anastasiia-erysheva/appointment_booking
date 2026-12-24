@@ -1,15 +1,45 @@
 import asyncio
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
-from aiogram.types import CallbackQuery, Message
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.base import StorageKey
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
-from appointment_booking.bot.api_client import ApiClientError, Doctor
+from appointment_booking.bot.api_client import (
+    ApiClientError,
+    Booking,
+    BookingConflictError,
+    BookingRequest,
+    BookingValidationError,
+    Doctor,
+    Patient,
+    Service,
+    Slot,
+)
 from appointment_booking.bot.handlers import (
+    ACTION_BACK,
+    ACTION_CANCEL,
+    ACTION_CONFIRM,
     DOCTORS_PER_PAGE,
+    SLOTS_PER_PAGE,
     PageNavigationTracker,
     build_doctors_keyboard,
+    cmd_cancel,
+    cmd_start,
+    on_booking_back,
+    on_booking_cancel,
+    on_booking_confirm,
+    on_doctor_selected,
     on_doctors_page,
+    on_name_entered,
+    on_phone_entered,
+    on_service_selected,
+    on_slot_selected,
+    on_slots_page,
 )
+from appointment_booking.bot.states import BookingStates
 
 
 def _make_doctors(count: int, *, start_id: int = 1) -> list[Doctor]:
@@ -23,22 +53,82 @@ def _make_doctors(count: int, *, start_id: int = 1) -> list[Doctor]:
     ]
 
 
+def _make_services(count: int, *, start_id: int = 1) -> list[Service]:
+    return [
+        Service(
+            service_id=idx,
+            name=f"Service {idx}",
+            duration_minutes=30,
+            price=1000 * idx,
+        )
+        for idx in range(start_id, start_id + count)
+    ]
+
+
+def _make_slots(
+    count: int,
+    *,
+    doctor_id: int = 1,
+    start_id: int = 1,
+) -> list[Slot]:
+    base = datetime(2027, 1, 10, 9, 0, tzinfo=UTC)
+    return [
+        Slot(
+            slot_id=idx,
+            doctor_id=doctor_id,
+            room_number="101",
+            start_time=base + timedelta(minutes=30 * (idx - start_id)),
+            end_time=base + timedelta(minutes=30 * (idx - start_id + 1)),
+            status="free",
+        )
+        for idx in range(start_id, start_id + count)
+    ]
+
+
+def _make_state(*, chat_id: int = 100, user_id: int = 42) -> FSMContext:
+    storage = MemoryStorage()
+    return FSMContext(
+        storage=storage,
+        key=StorageKey(bot_id=1, chat_id=chat_id, user_id=user_id),
+    )
+
+
+def _make_message(
+    text: str = "",
+    *,
+    chat_id: int = 100,
+    message_id: int = 200,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> AsyncMock:
+    message = AsyncMock(spec=Message)
+    message.text = text
+    message.chat = MagicMock(id=chat_id)
+    message.message_id = message_id
+    message.reply_markup = reply_markup
+    message.answer = AsyncMock()
+    message.edit_reply_markup = AsyncMock()
+    message.edit_text = AsyncMock()
+    return message
+
+
 def _make_callback(
     data: str,
     *,
     chat_id: int = 100,
     message_id: int = 200,
+    user_id: int = 42,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> tuple[AsyncMock, AsyncMock]:
-    message = AsyncMock(spec=Message)
-    message.chat = MagicMock(id=chat_id)
-    message.message_id = message_id
-    message.answer = AsyncMock()
-    message.edit_reply_markup = AsyncMock()
-    message.edit_text = AsyncMock()
+    message = _make_message(
+        chat_id=chat_id,
+        message_id=message_id,
+        reply_markup=reply_markup,
+    )
 
     callback = AsyncMock(spec=CallbackQuery)
     callback.data = data
     callback.message = message
+    callback.from_user = MagicMock(id=user_id)
     callback.answer = AsyncMock()
     return callback, message
 
@@ -212,3 +302,364 @@ async def test_on_doctors_page_api_error_acknowledges_first_and_sends_message() 
     message.answer.assert_awaited_once()
     assert "temporarily unavailable" in message.answer.call_args.args[0].lower()
     message.edit_reply_markup.assert_not_awaited()
+
+
+async def test_full_booking_flow_multiple_services() -> None:
+    doctors = _make_doctors(2)
+    services = _make_services(2)
+    slots = _make_slots(2, doctor_id=1, start_id=10)
+    booking = Booking(
+        slot_id=10,
+        doctor_id=1,
+        service_id=2,
+        patient_id=7,
+        room_number="101",
+        start_time=slots[0].start_time,
+        end_time=slots[0].end_time,
+        status="booked",
+        cancel_token="tok_123",
+        doctor=doctors[0],
+        service=services[1],
+        patient=Patient(patient_id=7, name="Jane Doe", telephone="+905551234567"),
+    )
+
+    api_client = AsyncMock()
+    api_client.get_doctors_page.return_value = doctors
+    api_client.get_doctor_services.return_value = services
+    api_client.get_doctor_slots_page.return_value = slots
+    api_client.create_booking.return_value = booking
+
+    state = _make_state(user_id=777)
+    tracker = PageNavigationTracker()
+    in_flight: set[int] = set()
+
+    # 1. /start
+    start_msg = _make_message("/start")
+    await cmd_start(start_msg, api_client, state)
+    assert await state.get_state() == BookingStates.choosing_doctor.state
+    doctors_markup = start_msg.answer.call_args.kwargs["reply_markup"]
+
+    # 2. Choose doctor -> shows 2 services
+    cb_doc, doc_msg = _make_callback(
+        "doctor:1", user_id=777, reply_markup=doctors_markup
+    )
+    await on_doctor_selected(cb_doc, api_client, state, nav_tracker=tracker)
+    assert await state.get_state() == BookingStates.choosing_service.state
+    services_markup = doc_msg.edit_text.call_args.kwargs["reply_markup"]
+
+    # 3. Choose service -> shows free slots
+    cb_srv, srv_msg = _make_callback(
+        "service:2", user_id=777, reply_markup=services_markup
+    )
+    await on_service_selected(cb_srv, api_client, state, nav_tracker=tracker)
+    assert await state.get_state() == BookingStates.choosing_slot.state
+    slots_markup = srv_msg.edit_text.call_args.kwargs["reply_markup"]
+
+    # 4. Choose slot -> asks for name
+    cb_slot, _ = _make_callback("slot:10", user_id=777, reply_markup=slots_markup)
+    await on_slot_selected(cb_slot, state)
+    assert await state.get_state() == BookingStates.entering_name.state
+
+    # 5. Enter name -> asks for phone
+    name_msg = _make_message("  Jane Doe  ")
+    await on_name_entered(name_msg, state)
+    assert await state.get_state() == BookingStates.entering_phone.state
+
+    # 6. Enter phone (with formatting) -> shows summary
+    phone_msg = _make_message("+90 (555) 123-45-67")
+    await on_phone_entered(phone_msg, state)
+    assert await state.get_state() == BookingStates.confirming.state
+    assert "+905551234567" in phone_msg.answer.call_args.args[0]
+
+    # 7. Confirm booking -> calls POST /bookings with telegram_id and clears state
+    cb_confirm, confirm_msg = _make_callback(ACTION_CONFIRM, user_id=777)
+    await on_booking_confirm(
+        cb_confirm, api_client, state, in_flight_bookings=in_flight
+    )
+
+    api_client.create_booking.assert_awaited_once_with(
+        BookingRequest(
+            slot_id=10,
+            service_id=2,
+            patient_name="Jane Doe",
+            telephone="+905551234567",
+            telegram_id="777",
+        )
+    )
+    assert await state.get_state() is None
+    assert not in_flight
+    confirmed_text = confirm_msg.edit_text.call_args.args[0]
+    assert "confirmed" in confirmed_text.lower()
+    assert "101" in confirmed_text
+
+
+async def test_single_service_auto_selected_and_back_returns_to_doctors() -> None:
+    doctors = _make_doctors(2)
+    services = _make_services(1)
+    slots = _make_slots(2, doctor_id=1)
+
+    api_client = AsyncMock()
+    api_client.get_doctor_services.return_value = services
+    api_client.get_doctor_slots_page.return_value = slots
+    api_client.get_doctors_page.return_value = doctors
+
+    state = _make_state()
+    tracker = PageNavigationTracker()
+
+    cb_doc, _ = _make_callback("doctor:1")
+    await on_doctor_selected(cb_doc, api_client, state, nav_tracker=tracker)
+
+    assert await state.get_state() == BookingStates.choosing_slot.state
+    data = await state.get_data()
+    assert data["service_id"] == 1
+    assert data["service_auto_selected"] is True
+
+    cb_back, back_msg = _make_callback(ACTION_BACK)
+    await on_booking_back(cb_back, api_client, state, nav_tracker=tracker)
+
+    assert await state.get_state() == BookingStates.choosing_doctor.state
+    assert "choose a doctor" in back_msg.edit_text.call_args.args[0].lower()
+
+
+async def test_no_free_slots_shows_english_message_with_back_cancel() -> None:
+    api_client = AsyncMock()
+    api_client.get_doctor_slots_page.return_value = []
+
+    state = _make_state()
+    await state.update_data(doctor_id=1, doctor_label="Doctor 1")
+    tracker = PageNavigationTracker()
+
+    cb_srv, srv_msg = _make_callback("service:2")
+    await on_service_selected(cb_srv, api_client, state, nav_tracker=tracker)
+
+    assert await state.get_state() == BookingStates.choosing_slot.state
+    text = srv_msg.edit_text.call_args.args[0]
+    assert "no available slots" in text.lower()
+    markup = srv_msg.edit_text.call_args.kwargs["reply_markup"]
+    assert [btn.callback_data for btn in markup.inline_keyboard[-1]] == [
+        ACTION_BACK,
+        ACTION_CANCEL,
+    ]
+
+
+async def test_on_slots_page_pagination_and_stale_discard() -> None:
+    all_slots = _make_slots(25, doctor_id=1, start_id=1)
+    release_first = asyncio.Event()
+    first_started = asyncio.Event()
+
+    api_client = AsyncMock()
+
+    async def fake_slots(
+        doctor_id: int, *, limit: int, offset: int = 0, only_free: bool = True
+    ) -> list[Slot]:
+        assert doctor_id == 1
+        assert limit == SLOTS_PER_PAGE + 1
+        if offset == 10:
+            first_started.set()
+            await release_first.wait()
+        return all_slots[offset : offset + limit]
+
+    api_client.get_doctor_slots_page.side_effect = fake_slots
+
+    state = _make_state()
+    await state.update_data(
+        doctor_id=1, doctor_label="Doctor 1", service_label="Service 1"
+    )
+    tracker = PageNavigationTracker()
+
+    cb1, message = _make_callback("slots_page:1", chat_id=10, message_id=20)
+    cb2, _ = _make_callback("slots_page:2", chat_id=10, message_id=20)
+    cb2.message = message
+
+    task1 = asyncio.create_task(
+        on_slots_page(cb1, api_client, state, nav_tracker=tracker)
+    )
+    try:
+        await asyncio.wait_for(first_started.wait(), timeout=2.0)
+        await on_slots_page(cb2, api_client, state, nav_tracker=tracker)
+    finally:
+        release_first.set()
+        await task1
+
+    assert message.edit_text.await_count == 1
+    markup = message.edit_text.call_args.kwargs["reply_markup"]
+    assert markup.inline_keyboard[0][0].callback_data == "slot:21"
+    assert not tracker._latest
+
+
+async def test_validation_rejects_invalid_name_and_phone() -> None:
+    state = _make_state()
+    await state.set_state(BookingStates.entering_name)
+
+    bad_name = _make_message("12345")
+    await on_name_entered(bad_name, state)
+    assert await state.get_state() == BookingStates.entering_name.state
+    assert "valid name" in bad_name.answer.call_args.args[0].lower()
+
+    await state.set_state(BookingStates.entering_phone)
+    bad_phone = _make_message("89991234567")
+    await on_phone_entered(bad_phone, state)
+    assert await state.get_state() == BookingStates.entering_phone.state
+    assert "e.164" in bad_phone.answer.call_args.args[0].lower()
+
+
+async def test_cancel_button_and_command_clear_state() -> None:
+    state = _make_state()
+    await state.set_state(BookingStates.entering_phone)
+    await state.update_data(doctor_id=1)
+
+    cb_cancel, cancel_msg = _make_callback(ACTION_CANCEL)
+    await on_booking_cancel(cb_cancel, state)
+    assert await state.get_state() is None
+    assert await state.get_data() == {}
+    assert "cancelled" in cancel_msg.edit_text.call_args.args[0].lower()
+
+    await state.set_state(BookingStates.entering_name)
+    cmd_msg = _make_message("/cancel")
+    await cmd_cancel(cmd_msg, state)
+    assert await state.get_state() is None
+    assert "cancelled" in cmd_msg.answer.call_args.args[0].lower()
+
+
+async def test_confirm_409_slot_taken_clears_slot_id_and_reloads_slots() -> None:
+    api_client = AsyncMock()
+    api_client.create_booking.side_effect = BookingConflictError(
+        "conflict", error_code="slot_taken"
+    )
+    api_client.get_doctor_slots_page.return_value = _make_slots(
+        2, doctor_id=1, start_id=50
+    )
+
+    state = _make_state()
+    await state.set_state(BookingStates.confirming)
+    await state.update_data(
+        doctor_id=1,
+        doctor_label="Doctor 1",
+        service_id=2,
+        service_label="Service 2",
+        slot_id=10,
+        slot_label="Jan 10, 12:00-12:30",
+        patient_name="Jane Doe",
+        telephone="+905551234567",
+    )
+
+    cb, msg = _make_callback(ACTION_CONFIRM)
+    await on_booking_confirm(cb, api_client, state, in_flight_bookings=set())
+
+    assert await state.get_state() == BookingStates.choosing_slot.state
+    data = await state.get_data()
+    assert data["slot_id"] is None
+    assert data["slot_label"] is None
+    assert "just taken" in msg.edit_text.call_args.args[0].lower()
+    api_client.get_doctor_slots_page.assert_awaited_once()
+
+
+async def test_confirm_422_slot_in_past_clears_slot_id_and_reloads_slots() -> None:
+    api_client = AsyncMock()
+    api_client.create_booking.side_effect = BookingValidationError(
+        "past", error_code="slot_in_past"
+    )
+    api_client.get_doctor_slots_page.return_value = _make_slots(
+        1, doctor_id=1, start_id=60
+    )
+
+    state = _make_state()
+    await state.set_state(BookingStates.confirming)
+    await state.update_data(
+        doctor_id=1,
+        doctor_label="Doctor 1",
+        service_id=2,
+        service_label="Service 2",
+        slot_id=10,
+        slot_label="Jan 10, 12:00-12:30",
+        patient_name="Jane Doe",
+        telephone="+905551234567",
+    )
+
+    cb, msg = _make_callback(ACTION_CONFIRM)
+    await on_booking_confirm(cb, api_client, state, in_flight_bookings=set())
+
+    assert await state.get_state() == BookingStates.choosing_slot.state
+    data = await state.get_data()
+    assert data["slot_id"] is None
+    assert data["slot_label"] is None
+    assert "already passed" in msg.edit_text.call_args.args[0].lower()
+
+
+async def test_confirm_409_telegram_conflict_returns_to_phone_step() -> None:
+    api_client = AsyncMock()
+    api_client.create_booking.side_effect = BookingConflictError(
+        "conflict", error_code="patient_telegram_conflict"
+    )
+
+    state = _make_state()
+    await state.set_state(BookingStates.confirming)
+    await state.update_data(
+        doctor_id=1,
+        service_id=2,
+        slot_id=10,
+        patient_name="Jane Doe",
+        telephone="+905551234567",
+    )
+
+    cb, msg = _make_callback(ACTION_CONFIRM)
+    await on_booking_confirm(cb, api_client, state, in_flight_bookings=set())
+
+    assert await state.get_state() == BookingStates.entering_phone.state
+    assert "already linked" in msg.edit_text.call_args.args[0].lower()
+
+
+async def test_confirm_double_click_is_ignored_with_callback_answer() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    slots = _make_slots(1, doctor_id=1, start_id=10)
+    booking = Booking(
+        slot_id=10,
+        doctor_id=1,
+        service_id=2,
+        patient_id=7,
+        room_number="101",
+        start_time=slots[0].start_time,
+        end_time=slots[0].end_time,
+        status="booked",
+        doctor=Doctor(doctor_id=1, name="Doctor 1", specialty="Spec"),
+        service=Service(service_id=2, name="Service 2", duration_minutes=30, price=500),
+        patient=Patient(patient_id=7, name="Jane Doe", telephone="+905551234567"),
+    )
+
+    api_client = AsyncMock()
+
+    async def slow_create(payload: BookingRequest) -> Booking:
+        started.set()
+        await release.wait()
+        return booking
+
+    api_client.create_booking.side_effect = slow_create
+
+    state = _make_state(user_id=55)
+    await state.set_state(BookingStates.confirming)
+    await state.update_data(
+        doctor_id=1,
+        service_id=2,
+        slot_id=10,
+        patient_name="Jane Doe",
+        telephone="+905551234567",
+    )
+    in_flight: set[int] = set()
+
+    cb1, _ = _make_callback(ACTION_CONFIRM, user_id=55)
+    cb2, _ = _make_callback(ACTION_CONFIRM, user_id=55)
+
+    task1 = asyncio.create_task(
+        on_booking_confirm(cb1, api_client, state, in_flight_bookings=in_flight)
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await on_booking_confirm(cb2, api_client, state, in_flight_bookings=in_flight)
+    finally:
+        release.set()
+        await task1
+
+    api_client.create_booking.assert_awaited_once()
+    cb2.answer.assert_awaited_once_with("Booking is being processed...")
+    assert not in_flight

@@ -1,9 +1,12 @@
 import itertools
+import re
 from functools import partial
+from zoneinfo import ZoneInfo
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -11,10 +14,41 @@ from aiogram.types import (
     Message,
 )
 
-from appointment_booking.bot.api_client import ApiClientError, BookingApiClient, Doctor
+from appointment_booking.bot.api_client import (
+    ApiClientError,
+    BookingApiClient,
+    BookingConflictError,
+    BookingRequest,
+    BookingValidationError,
+    Doctor,
+    Service,
+    Slot,
+)
+from appointment_booking.bot.config import bot_settings
+from appointment_booking.bot.states import BookingStates
 
 DOCTORS_PER_PAGE = 10
+SLOTS_PER_PAGE = 10
+
 DOCTORS_PAGE_PREFIX = "doctors_page:"
+DOCTOR_PREFIX = "doctor:"
+SERVICE_PREFIX = "service:"
+SLOT_PREFIX = "slot:"
+SLOTS_PAGE_PREFIX = "slots_page:"
+
+ACTION_BACK = "booking:back"
+ACTION_CANCEL = "booking:cancel"
+ACTION_CONFIRM = "booking:confirm"
+
+NAME_PATTERN = re.compile(r"^[А-Яа-яЁёA-Za-z\s-]+$")
+PHONE_PATTERN = re.compile(r"^\+[1-9]\d{7,14}$")
+
+UNAVAILABLE_TEXT = (
+    "Sorry, the clinic service is temporarily unavailable. Please try again later."
+)
+SESSION_EXPIRED_TEXT = (
+    "Your booking session has expired. Please send /start to begin again."
+)
 
 
 class PageNavigationTracker:
@@ -37,6 +71,53 @@ class PageNavigationTracker:
             self._latest.pop(message_key, None)
 
 
+def validate_patient_name(raw_name: str) -> str | None:
+    cleaned = raw_name.strip()
+    if len(cleaned) < 2 or len(cleaned) > 100:
+        return None
+    if not NAME_PATTERN.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def normalize_telephone(raw_phone: str) -> str | None:
+    cleaned = re.sub(r"[^\d+]", "", raw_phone.strip())
+    if not PHONE_PATTERN.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def format_slot_label(slot: Slot, tz: ZoneInfo | None = None) -> str:
+    target_tz = tz or bot_settings.clinic_tz
+    start_local = slot.start_time.astimezone(target_tz)
+    end_local = slot.end_time.astimezone(target_tz)
+    return f"{start_local:%b %d, %H:%M}-{end_local:%H:%M}"
+
+
+def _find_button_text(message: Message, callback_data: str) -> str | None:
+    markup = message.reply_markup
+    if markup is None:
+        return None
+    for row in markup.inline_keyboard:
+        for button in row:
+            if button.callback_data == callback_data:
+                return button.text
+    return None
+
+
+async def _safe_edit_text(
+    message: Message,
+    text: str,
+    *,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    try:
+        await message.edit_text(text, reply_markup=reply_markup)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
 def build_doctors_keyboard(
     doctors: list[Doctor],
     *,
@@ -48,7 +129,7 @@ def build_doctors_keyboard(
         [
             InlineKeyboardButton(
                 text=f"{doctor.name} — {doctor.specialty}",
-                callback_data=f"doctor:{doctor.doctor_id}",
+                callback_data=f"{DOCTOR_PREFIX}{doctor.doctor_id}",
             )
         ]
         for doctor in doctors[:DOCTORS_PER_PAGE]
@@ -75,17 +156,177 @@ def build_doctors_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-async def cmd_start(message: Message, api_client: BookingApiClient) -> None:
+def build_services_keyboard(services: list[Service]) -> InlineKeyboardMarkup:
+    buttons = [
+        [
+            InlineKeyboardButton(
+                text=f"{service.name} — {service.duration_minutes} min, {service.price}",
+                callback_data=f"{SERVICE_PREFIX}{service.service_id}",
+            )
+        ]
+        for service in services
+    ]
+    buttons.append(
+        [
+            InlineKeyboardButton(text="Back", callback_data=ACTION_BACK),
+            InlineKeyboardButton(text="Cancel", callback_data=ACTION_CANCEL),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def build_slots_keyboard(
+    slots: list[Slot],
+    *,
+    page: int = 0,
+    has_next: bool = False,
+) -> InlineKeyboardMarkup:
+    current_page = max(0, page)
+    buttons = [
+        [
+            InlineKeyboardButton(
+                text=format_slot_label(slot),
+                callback_data=f"{SLOT_PREFIX}{slot.slot_id}",
+            )
+        ]
+        for slot in slots[:SLOTS_PER_PAGE]
+    ]
+
+    nav_row: list[InlineKeyboardButton] = []
+    if current_page > 0:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="Previous",
+                callback_data=f"{SLOTS_PAGE_PREFIX}{current_page - 1}",
+            )
+        )
+    if has_next:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="Next",
+                callback_data=f"{SLOTS_PAGE_PREFIX}{current_page + 1}",
+            )
+        )
+    if nav_row:
+        buttons.append(nav_row)
+
+    buttons.append(
+        [
+            InlineKeyboardButton(text="Back", callback_data=ACTION_BACK),
+            InlineKeyboardButton(text="Cancel", callback_data=ACTION_CANCEL),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def build_back_cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Back", callback_data=ACTION_BACK),
+                InlineKeyboardButton(text="Cancel", callback_data=ACTION_CANCEL),
+            ]
+        ]
+    )
+
+
+def build_confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Confirm booking",
+                    callback_data=ACTION_CONFIRM,
+                )
+            ],
+            [
+                InlineKeyboardButton(text="Back", callback_data=ACTION_BACK),
+                InlineKeyboardButton(text="Cancel", callback_data=ACTION_CANCEL),
+            ],
+        ]
+    )
+
+
+async def _render_slots_page(
+    message: Message,
+    api_client: BookingApiClient,
+    state: FSMContext,
+    *,
+    doctor_id: int,
+    doctor_label: str,
+    service_label: str,
+    page: int = 0,
+    header_notice: str | None = None,
+    nav_tracker: PageNavigationTracker | None = None,
+    message_key: tuple[int, int] | None = None,
+    request_token: int | None = None,
+) -> None:
+    def _is_still_latest() -> bool:
+        if nav_tracker is None or message_key is None or request_token is None:
+            return True
+        return nav_tracker.is_latest(message_key, request_token)
+
+    try:
+        items = await api_client.get_doctor_slots_page(
+            doctor_id,
+            limit=SLOTS_PER_PAGE + 1,
+            offset=page * SLOTS_PER_PAGE,
+        )
+        if not items and page > 0:
+            page = 0
+            items = await api_client.get_doctor_slots_page(
+                doctor_id,
+                limit=SLOTS_PER_PAGE + 1,
+                offset=0,
+            )
+    except ApiClientError:
+        if not _is_still_latest():
+            return
+        await message.answer(UNAVAILABLE_TEXT)
+        return
+
+    if not _is_still_latest():
+        return
+
+    await state.set_state(BookingStates.choosing_slot)
+
+    prefix = f"{header_notice}\n\n" if header_notice else ""
+    context_lines = f"Doctor: {doctor_label}\nService: {service_label}"
+
+    if not items:
+        await _safe_edit_text(
+            message,
+            f"{prefix}{context_lines}\n\n"
+            "There are no available slots for this doctor right now.",
+            reply_markup=build_back_cancel_keyboard(),
+        )
+        return
+
+    has_next = len(items) > SLOTS_PER_PAGE
+    await _safe_edit_text(
+        message,
+        f"{prefix}{context_lines}\n\nPlease choose an available time slot:",
+        reply_markup=build_slots_keyboard(
+            items[:SLOTS_PER_PAGE],
+            page=page,
+            has_next=has_next,
+        ),
+    )
+
+
+async def cmd_start(
+    message: Message,
+    api_client: BookingApiClient,
+    state: FSMContext,
+) -> None:
+    await state.clear()
     try:
         items = await api_client.get_doctors_page(
             limit=DOCTORS_PER_PAGE + 1,
             offset=0,
         )
     except ApiClientError:
-        await message.answer(
-            "Sorry, the clinic service is temporarily unavailable. "
-            "Please try again later."
-        )
+        await message.answer(UNAVAILABLE_TEXT)
         return
 
     if not items:
@@ -94,6 +335,7 @@ async def cmd_start(message: Message, api_client: BookingApiClient) -> None:
         )
         return
 
+    await state.set_state(BookingStates.choosing_doctor)
     has_next = len(items) > DOCTORS_PER_PAGE
     await message.answer(
         "Welcome to the clinic booking bot! Please choose a doctor:",
@@ -103,6 +345,11 @@ async def cmd_start(message: Message, api_client: BookingApiClient) -> None:
             has_next=has_next,
         ),
     )
+
+
+async def cmd_cancel(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer("Booking cancelled. Send /start to begin again.")
 
 
 async def on_doctors_page(
@@ -143,18 +390,16 @@ async def on_doctors_page(
         except ApiClientError:
             if not nav_tracker.is_latest(message_key, request_token):
                 return
-            await callback.message.answer(
-                "Sorry, the clinic service is temporarily unavailable. "
-                "Please try again later."
-            )
+            await callback.message.answer(UNAVAILABLE_TEXT)
             return
 
         if not nav_tracker.is_latest(message_key, request_token):
             return
 
         if not items:
-            await callback.message.edit_text(
-                "There are currently no doctors available for booking."
+            await _safe_edit_text(
+                callback.message,
+                "There are currently no doctors available for booking.",
             )
             return
 
@@ -174,21 +419,603 @@ async def on_doctors_page(
         nav_tracker.release(message_key, request_token)
 
 
-async def on_doctor_selected(callback: CallbackQuery) -> None:
-    await callback.answer()
-    if isinstance(callback.message, Message):
-        await callback.message.answer(
-            "Doctor selected! Service selection will be available in the next step."
+async def on_doctor_selected(
+    callback: CallbackQuery,
+    api_client: BookingApiClient,
+    state: FSMContext,
+    *,
+    nav_tracker: PageNavigationTracker,
+) -> None:
+    raw_id = (callback.data or "").removeprefix(DOCTOR_PREFIX)
+    try:
+        doctor_id = int(raw_id)
+    except ValueError:
+        await callback.answer()
+        return
+
+    if doctor_id < 1 or not isinstance(callback.message, Message):
+        await callback.answer()
+        return
+
+    message_key = (callback.message.chat.id, callback.message.message_id)
+    request_token = nav_tracker.next_token(message_key)
+    try:
+        await callback.answer()
+        if not nav_tracker.is_latest(message_key, request_token):
+            return
+
+        doctor_label = (
+            _find_button_text(callback.message, callback.data or "")
+            or f"Doctor #{doctor_id}"
         )
+
+        try:
+            services = await api_client.get_doctor_services(doctor_id)
+        except ApiClientError:
+            if not nav_tracker.is_latest(message_key, request_token):
+                return
+            await callback.message.answer(UNAVAILABLE_TEXT)
+            return
+
+        if not nav_tracker.is_latest(message_key, request_token):
+            return
+
+        await state.update_data(
+            doctor_id=doctor_id,
+            doctor_label=doctor_label,
+            service_id=None,
+            service_label=None,
+            service_auto_selected=False,
+            slot_id=None,
+            slot_label=None,
+        )
+
+        if not services:
+            await state.set_state(BookingStates.choosing_service)
+            await _safe_edit_text(
+                callback.message,
+                f"Doctor: {doctor_label}\n\n"
+                "There are currently no services available for this doctor.",
+                reply_markup=build_back_cancel_keyboard(),
+            )
+            return
+
+        if len(services) == 1:
+            service = services[0]
+            service_label = (
+                f"{service.name} — {service.duration_minutes} min, {service.price}"
+            )
+            await state.update_data(
+                service_id=service.service_id,
+                service_label=service_label,
+                service_auto_selected=True,
+            )
+            await _render_slots_page(
+                callback.message,
+                api_client,
+                state,
+                doctor_id=doctor_id,
+                doctor_label=doctor_label,
+                service_label=service_label,
+                page=0,
+                nav_tracker=nav_tracker,
+                message_key=message_key,
+                request_token=request_token,
+            )
+            return
+
+        await state.set_state(BookingStates.choosing_service)
+        await _safe_edit_text(
+            callback.message,
+            f"Doctor: {doctor_label}\n\nPlease choose a service:",
+            reply_markup=build_services_keyboard(services),
+        )
+    finally:
+        nav_tracker.release(message_key, request_token)
+
+
+async def on_service_selected(
+    callback: CallbackQuery,
+    api_client: BookingApiClient,
+    state: FSMContext,
+    *,
+    nav_tracker: PageNavigationTracker,
+) -> None:
+    raw_id = (callback.data or "").removeprefix(SERVICE_PREFIX)
+    try:
+        service_id = int(raw_id)
+    except ValueError:
+        await callback.answer()
+        return
+
+    if service_id < 1 or not isinstance(callback.message, Message):
+        await callback.answer()
+        return
+
+    message_key = (callback.message.chat.id, callback.message.message_id)
+    request_token = nav_tracker.next_token(message_key)
+    try:
+        await callback.answer()
+        if not nav_tracker.is_latest(message_key, request_token):
+            return
+
+        data = await state.get_data()
+        doctor_id = data.get("doctor_id")
+        doctor_label = data.get("doctor_label") or f"Doctor #{doctor_id}"
+        if not isinstance(doctor_id, int):
+            await _safe_edit_text(callback.message, SESSION_EXPIRED_TEXT)
+            await state.clear()
+            return
+
+        service_label = (
+            _find_button_text(callback.message, callback.data or "")
+            or f"Service #{service_id}"
+        )
+        await state.update_data(
+            service_id=service_id,
+            service_label=service_label,
+            service_auto_selected=False,
+            slot_id=None,
+            slot_label=None,
+        )
+        await _render_slots_page(
+            callback.message,
+            api_client,
+            state,
+            doctor_id=doctor_id,
+            doctor_label=doctor_label,
+            service_label=service_label,
+            page=0,
+            nav_tracker=nav_tracker,
+            message_key=message_key,
+            request_token=request_token,
+        )
+    finally:
+        nav_tracker.release(message_key, request_token)
+
+
+async def on_slots_page(
+    callback: CallbackQuery,
+    api_client: BookingApiClient,
+    state: FSMContext,
+    *,
+    nav_tracker: PageNavigationTracker,
+) -> None:
+    raw_page = (callback.data or "").removeprefix(SLOTS_PAGE_PREFIX)
+    try:
+        page = max(0, int(raw_page))
+    except ValueError:
+        await callback.answer()
+        return
+
+    if not isinstance(callback.message, Message):
+        await callback.answer()
+        return
+
+    message_key = (callback.message.chat.id, callback.message.message_id)
+    request_token = nav_tracker.next_token(message_key)
+    try:
+        await callback.answer()
+        if not nav_tracker.is_latest(message_key, request_token):
+            return
+
+        data = await state.get_data()
+        doctor_id = data.get("doctor_id")
+        doctor_label = data.get("doctor_label") or f"Doctor #{doctor_id}"
+        service_label = data.get("service_label") or "Selected service"
+        if not isinstance(doctor_id, int):
+            await _safe_edit_text(callback.message, SESSION_EXPIRED_TEXT)
+            await state.clear()
+            return
+
+        await _render_slots_page(
+            callback.message,
+            api_client,
+            state,
+            doctor_id=doctor_id,
+            doctor_label=doctor_label,
+            service_label=service_label,
+            page=page,
+            nav_tracker=nav_tracker,
+            message_key=message_key,
+            request_token=request_token,
+        )
+    finally:
+        nav_tracker.release(message_key, request_token)
+
+
+async def on_slot_selected(callback: CallbackQuery, state: FSMContext) -> None:
+    raw_id = (callback.data or "").removeprefix(SLOT_PREFIX)
+    try:
+        slot_id = int(raw_id)
+    except ValueError:
+        await callback.answer()
+        return
+
+    await callback.answer()
+    if slot_id < 1 or not isinstance(callback.message, Message):
+        return
+
+    data = await state.get_data()
+    if not isinstance(data.get("doctor_id"), int) or not isinstance(
+        data.get("service_id"), int
+    ):
+        await _safe_edit_text(callback.message, SESSION_EXPIRED_TEXT)
+        await state.clear()
+        return
+
+    slot_label = (
+        _find_button_text(callback.message, callback.data or "") or f"Slot #{slot_id}"
+    )
+    await state.update_data(slot_id=slot_id, slot_label=slot_label)
+    await state.set_state(BookingStates.entering_name)
+    await _safe_edit_text(
+        callback.message,
+        f"Selected time: {slot_label}\n\nPlease enter your full name:",
+        reply_markup=build_back_cancel_keyboard(),
+    )
+
+
+async def on_name_entered(message: Message, state: FSMContext) -> None:
+    cleaned_name = validate_patient_name(message.text or "")
+    if cleaned_name is None:
+        await message.answer(
+            "Please enter a valid name (2-100 characters, letters, spaces, "
+            "and hyphens only).",
+            reply_markup=build_back_cancel_keyboard(),
+        )
+        return
+
+    await state.update_data(patient_name=cleaned_name)
+    await state.set_state(BookingStates.entering_phone)
+    await message.answer(
+        "Please enter your phone number in international format (e.g., +905551234567):",
+        reply_markup=build_back_cancel_keyboard(),
+    )
+
+
+async def on_phone_entered(message: Message, state: FSMContext) -> None:
+    normalized_phone = normalize_telephone(message.text or "")
+    if normalized_phone is None:
+        await message.answer(
+            "Please enter a valid phone number in international E.164 format "
+            "(e.g., +905551234567).",
+            reply_markup=build_back_cancel_keyboard(),
+        )
+        return
+
+    await state.update_data(telephone=normalized_phone)
+    await state.set_state(BookingStates.confirming)
+    data = await state.get_data()
+
+    summary = (
+        "Please review your appointment details:\n\n"
+        f"Doctor: {data.get('doctor_label', 'N/A')}\n"
+        f"Service: {data.get('service_label', 'N/A')}\n"
+        f"Time: {data.get('slot_label', 'N/A')}\n"
+        f"Patient: {data.get('patient_name', 'N/A')}\n"
+        f"Phone: {normalized_phone}"
+    )
+    await message.answer(summary, reply_markup=build_confirm_keyboard())
+
+
+async def on_booking_confirm(
+    callback: CallbackQuery,
+    api_client: BookingApiClient,
+    state: FSMContext,
+    *,
+    in_flight_bookings: set[int],
+) -> None:
+    if not isinstance(callback.message, Message):
+        await callback.answer()
+        return
+
+    user_key = (
+        callback.from_user.id
+        if callback.from_user is not None
+        else callback.message.chat.id
+    )
+    if user_key in in_flight_bookings:
+        await callback.answer("Booking is being processed...")
+        return
+
+    in_flight_bookings.add(user_key)
+    try:
+        await callback.answer()
+
+        data = await state.get_data()
+        doctor_id = data.get("doctor_id")
+        service_id = data.get("service_id")
+        slot_id = data.get("slot_id")
+        patient_name = data.get("patient_name")
+        telephone = data.get("telephone")
+
+        if (
+            not isinstance(doctor_id, int)
+            or not isinstance(service_id, int)
+            or not isinstance(slot_id, int)
+            or not isinstance(patient_name, str)
+            or not isinstance(telephone, str)
+        ):
+            await _safe_edit_text(callback.message, SESSION_EXPIRED_TEXT)
+            await state.clear()
+            return
+
+        telegram_id = (
+            str(callback.from_user.id) if callback.from_user is not None else None
+        )
+        payload = BookingRequest(
+            slot_id=slot_id,
+            service_id=service_id,
+            patient_name=patient_name,
+            telephone=telephone,
+            telegram_id=telegram_id,
+        )
+
+        try:
+            booking = await api_client.create_booking(payload)
+        except BookingConflictError as exc:
+            if exc.error_code == "patient_telegram_conflict":
+                await state.set_state(BookingStates.entering_phone)
+                await _safe_edit_text(
+                    callback.message,
+                    "This Telegram account is already linked to another phone number. "
+                    "Please enter your registered phone number or cancel:",
+                    reply_markup=build_back_cancel_keyboard(),
+                )
+                return
+
+            await state.update_data(slot_id=None, slot_label=None)
+            await _render_slots_page(
+                callback.message,
+                api_client,
+                state,
+                doctor_id=doctor_id,
+                doctor_label=data.get("doctor_label") or f"Doctor #{doctor_id}",
+                service_label=data.get("service_label") or f"Service #{service_id}",
+                page=0,
+                header_notice="Sorry, that time slot was just taken. "
+                "Please choose another one.",
+            )
+            return
+        except BookingValidationError as exc:
+            await state.update_data(slot_id=None, slot_label=None)
+            notice_map = {
+                "slot_in_past": (
+                    "That time slot has already passed. Please choose another one."
+                ),
+                "service_too_long": (
+                    "The selected service does not fit into that time slot. "
+                    "Please choose another one."
+                ),
+                "slot_not_found": (
+                    "That time slot is no longer available. Please choose another one."
+                ),
+            }
+            notice = notice_map.get(
+                exc.error_code or "",
+                "That time slot cannot be booked. Please choose another one.",
+            )
+            await _render_slots_page(
+                callback.message,
+                api_client,
+                state,
+                doctor_id=doctor_id,
+                doctor_label=data.get("doctor_label") or f"Doctor #{doctor_id}",
+                service_label=data.get("service_label") or f"Service #{service_id}",
+                page=0,
+                header_notice=notice,
+            )
+            return
+        except ApiClientError:
+            await callback.message.answer(UNAVAILABLE_TEXT)
+            return
+
+        await state.clear()
+        time_label = format_slot_label(
+            Slot(
+                slot_id=booking.slot_id,
+                doctor_id=booking.doctor_id,
+                room_number=booking.room_number,
+                start_time=booking.start_time,
+                end_time=booking.end_time,
+                status=booking.status,
+            )
+        )
+        confirmation_text = (
+            "Your appointment is confirmed!\n\n"
+            f"Doctor: {booking.doctor.name} ({booking.doctor.specialty})\n"
+            f"Service: {booking.service.name} ({booking.service.price})\n"
+            f"Time: {time_label}\n"
+            f"Room: {booking.room_number}\n"
+            f"Patient: {booking.patient.name}\n"
+            f"Phone: {booking.patient.telephone}"
+        )
+        await _safe_edit_text(callback.message, confirmation_text, reply_markup=None)
+    finally:
+        in_flight_bookings.discard(user_key)
+
+
+async def on_booking_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    await state.clear()
+    if isinstance(callback.message, Message):
+        await _safe_edit_text(
+            callback.message,
+            "Booking cancelled. Send /start to begin again.",
+            reply_markup=None,
+        )
+
+
+async def on_booking_back(
+    callback: CallbackQuery,
+    api_client: BookingApiClient,
+    state: FSMContext,
+    *,
+    nav_tracker: PageNavigationTracker,
+) -> None:
+    if not isinstance(callback.message, Message):
+        await callback.answer()
+        return
+
+    message_key = (callback.message.chat.id, callback.message.message_id)
+    request_token = nav_tracker.next_token(message_key)
+    try:
+        await callback.answer()
+        if not nav_tracker.is_latest(message_key, request_token):
+            return
+
+        current_state = await state.get_state()
+        data = await state.get_data()
+
+        if current_state == BookingStates.confirming.state:
+            await state.set_state(BookingStates.entering_phone)
+            await _safe_edit_text(
+                callback.message,
+                "Please enter your phone number in international format "
+                "(e.g., +905551234567):",
+                reply_markup=build_back_cancel_keyboard(),
+            )
+            return
+
+        if current_state == BookingStates.entering_phone.state:
+            await state.set_state(BookingStates.entering_name)
+            await _safe_edit_text(
+                callback.message,
+                "Please enter your full name:",
+                reply_markup=build_back_cancel_keyboard(),
+            )
+            return
+
+        if current_state == BookingStates.entering_name.state:
+            doctor_id = data.get("doctor_id")
+            if isinstance(doctor_id, int):
+                await state.update_data(slot_id=None, slot_label=None)
+                await _render_slots_page(
+                    callback.message,
+                    api_client,
+                    state,
+                    doctor_id=doctor_id,
+                    doctor_label=data.get("doctor_label") or f"Doctor #{doctor_id}",
+                    service_label=data.get("service_label") or "Selected service",
+                    page=0,
+                    nav_tracker=nav_tracker,
+                    message_key=message_key,
+                    request_token=request_token,
+                )
+                return
+
+        if current_state == BookingStates.choosing_slot.state and not data.get(
+            "service_auto_selected"
+        ):
+            doctor_id = data.get("doctor_id")
+            doctor_label = data.get("doctor_label") or f"Doctor #{doctor_id}"
+            if isinstance(doctor_id, int):
+                try:
+                    services = await api_client.get_doctor_services(doctor_id)
+                except ApiClientError:
+                    if not nav_tracker.is_latest(message_key, request_token):
+                        return
+                    await callback.message.answer(UNAVAILABLE_TEXT)
+                    return
+
+                if not nav_tracker.is_latest(message_key, request_token):
+                    return
+
+                if len(services) > 1:
+                    await state.update_data(
+                        service_id=None,
+                        service_label=None,
+                        slot_id=None,
+                        slot_label=None,
+                    )
+                    await state.set_state(BookingStates.choosing_service)
+                    await _safe_edit_text(
+                        callback.message,
+                        f"Doctor: {doctor_label}\n\nPlease choose a service:",
+                        reply_markup=build_services_keyboard(services),
+                    )
+                    return
+
+        # Default: return to doctor selection.
+        try:
+            items = await api_client.get_doctors_page(
+                limit=DOCTORS_PER_PAGE + 1,
+                offset=0,
+            )
+        except ApiClientError:
+            if not nav_tracker.is_latest(message_key, request_token):
+                return
+            await callback.message.answer(UNAVAILABLE_TEXT)
+            return
+
+        if not nav_tracker.is_latest(message_key, request_token):
+            return
+
+        await state.clear()
+        if not items:
+            await _safe_edit_text(
+                callback.message,
+                "There are currently no doctors available for booking.",
+                reply_markup=None,
+            )
+            return
+
+        await state.set_state(BookingStates.choosing_doctor)
+        has_next = len(items) > DOCTORS_PER_PAGE
+        await _safe_edit_text(
+            callback.message,
+            "Please choose a doctor:",
+            reply_markup=build_doctors_keyboard(
+                items[:DOCTORS_PER_PAGE],
+                page=0,
+                has_next=has_next,
+            ),
+        )
+    finally:
+        nav_tracker.release(message_key, request_token)
 
 
 def build_booking_router() -> Router:
     router = Router(name="booking")
     nav_tracker = PageNavigationTracker()
+    in_flight_bookings: set[int] = set()
+
     router.message.register(cmd_start, CommandStart())
+    router.message.register(cmd_cancel, Command("cancel"))
+    router.message.register(on_name_entered, BookingStates.entering_name)
+    router.message.register(on_phone_entered, BookingStates.entering_phone)
+
     router.callback_query.register(
         partial(on_doctors_page, nav_tracker=nav_tracker),
         F.data.startswith(DOCTORS_PAGE_PREFIX),
     )
-    router.callback_query.register(on_doctor_selected, F.data.startswith("doctor:"))
+    router.callback_query.register(
+        partial(on_doctor_selected, nav_tracker=nav_tracker),
+        F.data.startswith(DOCTOR_PREFIX),
+    )
+    router.callback_query.register(
+        partial(on_service_selected, nav_tracker=nav_tracker),
+        F.data.startswith(SERVICE_PREFIX),
+    )
+    router.callback_query.register(
+        partial(on_slots_page, nav_tracker=nav_tracker),
+        F.data.startswith(SLOTS_PAGE_PREFIX),
+    )
+    router.callback_query.register(
+        on_slot_selected,
+        F.data.startswith(SLOT_PREFIX),
+    )
+    router.callback_query.register(
+        partial(on_booking_confirm, in_flight_bookings=in_flight_bookings),
+        F.data == ACTION_CONFIRM,
+    )
+    router.callback_query.register(
+        partial(on_booking_back, nav_tracker=nav_tracker),
+        F.data == ACTION_BACK,
+    )
+    router.callback_query.register(
+        on_booking_cancel,
+        F.data == ACTION_CANCEL,
+    )
     return router
