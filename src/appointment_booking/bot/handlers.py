@@ -1,5 +1,8 @@
+import asyncio
 import itertools
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from functools import partial
 from zoneinfo import ZoneInfo
 
@@ -75,6 +78,32 @@ class PageNavigationTracker:
     def invalidate_chat(self, chat_id: int) -> None:
         for key in [k for k in self._latest if k[0] == chat_id]:
             self._latest.pop(key, None)
+
+
+class UserLockManager:
+    """Per-user asyncio.Lock registry that cleans up idle locks."""
+
+    def __init__(self) -> None:
+        self._locks: dict[int, asyncio.Lock] = {}
+        self._waiters: dict[int, int] = {}
+
+    @asynccontextmanager
+    async def lock(self, user_key: int) -> AsyncIterator[None]:
+        lock = self._locks.get(user_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[user_key] = lock
+        self._waiters[user_key] = self._waiters.get(user_key, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            remaining = self._waiters.get(user_key, 1) - 1
+            if remaining <= 0:
+                self._waiters.pop(user_key, None)
+                self._locks.pop(user_key, None)
+            else:
+                self._waiters[user_key] = remaining
 
 
 def validate_patient_name(raw_name: str) -> str | None:
@@ -253,6 +282,23 @@ def build_back_cancel_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def build_retry_back_cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Retry",
+                    callback_data=f"{SLOTS_PAGE_PREFIX}0",
+                )
+            ],
+            [
+                InlineKeyboardButton(text="Back", callback_data=ACTION_BACK),
+                InlineKeyboardButton(text="Cancel", callback_data=ACTION_CANCEL),
+            ],
+        ]
+    )
+
+
 def build_confirm_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -319,8 +365,8 @@ async def _render_slots_page(
                 message,
                 f"{prefix}{context_lines}\n\n"
                 "Could not load available time slots right now. "
-                "Please press Back or try again later.",
-                reply_markup=build_back_cancel_keyboard(),
+                "Press Retry to try again.",
+                reply_markup=build_retry_back_cancel_keyboard(),
             )
         else:
             await message.answer(UNAVAILABLE_TEXT)
@@ -394,7 +440,6 @@ async def cmd_start(
         )
         return
 
-    await state.set_state(BookingStates.choosing_doctor)
     has_next = len(items) > DOCTORS_PER_PAGE
     sent = await message.answer(
         "Welcome to the clinic booking bot! Please choose a doctor:",
@@ -405,6 +450,7 @@ async def cmd_start(
         ),
     )
     await state.update_data(flow_message_id=_extract_message_id(sent))
+    await state.set_state(BookingStates.choosing_doctor)
 
 
 async def cmd_cancel(
@@ -413,23 +459,35 @@ async def cmd_cancel(
     *,
     nav_tracker: PageNavigationTracker | None = None,
     in_flight_bookings: set[int] | None = None,
+    user_locks: UserLockManager | None = None,
 ) -> None:
     user_key = _get_message_user_key(message)
-    if in_flight_bookings is not None and user_key in in_flight_bookings:
-        await message.answer(BOOKING_IN_PROGRESS_TEXT)
-        return
+    if user_locks is not None:
+        async with user_locks.lock(user_key):
+            if in_flight_bookings is not None and user_key in in_flight_bookings:
+                await message.answer(BOOKING_IN_PROGRESS_TEXT)
+                return
+            if nav_tracker is not None:
+                nav_tracker.invalidate_chat(message.chat.id)
+            await state.clear()
+    else:
+        if in_flight_bookings is not None and user_key in in_flight_bookings:
+            await message.answer(BOOKING_IN_PROGRESS_TEXT)
+            return
+        if nav_tracker is not None:
+            nav_tracker.invalidate_chat(message.chat.id)
+        await state.clear()
 
-    if nav_tracker is not None:
-        nav_tracker.invalidate_chat(message.chat.id)
-    await state.clear()
     await message.answer("Booking cancelled. Send /start to begin again.")
 
 
 async def on_doctors_page(
     callback: CallbackQuery,
     api_client: BookingApiClient,
+    state: FSMContext,
     *,
     nav_tracker: PageNavigationTracker,
+    in_flight_bookings: set[int] | None = None,
 ) -> None:
     raw_page = (callback.data or "").removeprefix(DOCTORS_PAGE_PREFIX)
     try:
@@ -440,6 +498,22 @@ async def on_doctors_page(
 
     if not isinstance(callback.message, Message):
         await callback.answer()
+        return
+
+    user_key = _get_callback_user_key(callback, callback.message)
+    if in_flight_bookings is not None and user_key in in_flight_bookings:
+        await callback.answer(BOOKING_IN_PROGRESS_TEXT)
+        return
+
+    current_state = await state.get_state()
+    data = await state.get_data()
+    flow_message_id = data.get("flow_message_id")
+    if (
+        current_state != BookingStates.choosing_doctor.state
+        or not isinstance(flow_message_id, int)
+        or callback.message.message_id != flow_message_id
+    ):
+        await callback.answer(OUTDATED_MENU_TEXT)
         return
 
     message_key = (callback.message.chat.id, callback.message.message_id)
@@ -516,11 +590,13 @@ async def on_doctor_selected(
         await callback.answer(BOOKING_IN_PROGRESS_TEXT)
         return
 
+    current_state = await state.get_state()
     data = await state.get_data()
     flow_message_id = data.get("flow_message_id")
     if (
-        isinstance(flow_message_id, int)
-        and callback.message.message_id != flow_message_id
+        current_state != BookingStates.choosing_doctor.state
+        or not isinstance(flow_message_id, int)
+        or callback.message.message_id != flow_message_id
     ):
         await callback.answer(OUTDATED_MENU_TEXT)
         return
@@ -750,6 +826,7 @@ async def on_slot_selected(
     callback: CallbackQuery,
     state: FSMContext,
     *,
+    nav_tracker: PageNavigationTracker | None = None,
     in_flight_bookings: set[int] | None = None,
 ) -> None:
     raw_id = (callback.data or "").removeprefix(SLOT_PREFIX)
@@ -786,6 +863,9 @@ async def on_slot_selected(
     if not isinstance(visible_slot_ids, list) or slot_id not in visible_slot_ids:
         await callback.answer(OUTDATED_MENU_TEXT)
         return
+
+    if nav_tracker is not None:
+        nav_tracker.invalidate_chat(callback.message.chat.id)
 
     await callback.answer()
 
@@ -825,7 +905,6 @@ async def on_name_entered(message: Message, state: FSMContext) -> None:
         await state.update_data(flow_message_id=_extract_message_id(sent))
         return
 
-    await state.set_state(BookingStates.entering_phone)
     sent = await message.answer(
         "Please enter your phone number in international format (e.g., +905551234567):",
         reply_markup=build_back_cancel_keyboard(),
@@ -835,6 +914,7 @@ async def on_name_entered(message: Message, state: FSMContext) -> None:
         flow_message_id=_extract_message_id(sent),
         confirm_message_id=None,
     )
+    await state.set_state(BookingStates.entering_phone)
 
 
 async def on_phone_entered(message: Message, state: FSMContext) -> None:
@@ -848,10 +928,7 @@ async def on_phone_entered(message: Message, state: FSMContext) -> None:
         await state.update_data(flow_message_id=_extract_message_id(sent))
         return
 
-    await state.update_data(telephone=normalized_phone)
-    await state.set_state(BookingStates.confirming)
     data = await state.get_data()
-
     summary = (
         "Please review your appointment details:\n\n"
         f"Doctor: {data.get('doctor_label', 'N/A')}\n"
@@ -862,7 +939,12 @@ async def on_phone_entered(message: Message, state: FSMContext) -> None:
     )
     sent = await message.answer(summary, reply_markup=build_confirm_keyboard())
     sent_id = _extract_message_id(sent)
-    await state.update_data(flow_message_id=sent_id, confirm_message_id=sent_id)
+    await state.update_data(
+        telephone=normalized_phone,
+        flow_message_id=sent_id,
+        confirm_message_id=sent_id,
+    )
+    await state.set_state(BookingStates.confirming)
 
 
 async def on_booking_confirm(
@@ -871,6 +953,7 @@ async def on_booking_confirm(
     state: FSMContext,
     *,
     in_flight_bookings: set[int],
+    user_locks: UserLockManager | None = None,
 ) -> None:
     if not isinstance(callback.message, Message):
         await callback.answer()
@@ -881,17 +964,34 @@ async def on_booking_confirm(
         await callback.answer(BOOKING_IN_PROGRESS_TEXT)
         return
 
-    current_state = await state.get_state()
-    data = await state.get_data()
-    confirm_message_id = data.get("confirm_message_id")
-    if current_state != BookingStates.confirming.state or (
-        isinstance(confirm_message_id, int)
-        and callback.message.message_id != confirm_message_id
-    ):
+    async def _claim_submission() -> tuple[str | None, dict[str, object]]:
+        if user_key in in_flight_bookings:
+            return ("in_flight", {})
+        current_state = await state.get_state()
+        current_data = await state.get_data()
+        confirm_message_id = current_data.get("confirm_message_id")
+        if (
+            current_state != BookingStates.confirming.state
+            or not isinstance(confirm_message_id, int)
+            or callback.message.message_id != confirm_message_id
+        ):
+            return ("outdated", {})
+        in_flight_bookings.add(user_key)
+        return (None, current_data)
+
+    if user_locks is not None:
+        async with user_locks.lock(user_key):
+            reject_reason, data = await _claim_submission()
+    else:
+        reject_reason, data = await _claim_submission()
+
+    if reject_reason == "in_flight":
+        await callback.answer(BOOKING_IN_PROGRESS_TEXT)
+        return
+    if reject_reason == "outdated":
         await callback.answer(OUTDATED_MENU_TEXT)
         return
 
-    in_flight_bookings.add(user_key)
     try:
         await callback.answer()
 
@@ -953,8 +1053,10 @@ async def on_booking_confirm(
                 api_client,
                 state,
                 doctor_id=doctor_id,
-                doctor_label=data.get("doctor_label") or f"Doctor #{doctor_id}",
-                service_label=data.get("service_label") or f"Service #{service_id}",
+                doctor_label=str(data.get("doctor_label") or f"Doctor #{doctor_id}"),
+                service_label=str(
+                    data.get("service_label") or f"Service #{service_id}"
+                ),
                 page=0,
                 header_notice="Sorry, that time slot was just taken. "
                 "Please choose another one.",
@@ -991,8 +1093,10 @@ async def on_booking_confirm(
                 api_client,
                 state,
                 doctor_id=doctor_id,
-                doctor_label=data.get("doctor_label") or f"Doctor #{doctor_id}",
-                service_label=data.get("service_label") or f"Service #{service_id}",
+                doctor_label=str(data.get("doctor_label") or f"Doctor #{doctor_id}"),
+                service_label=str(
+                    data.get("service_label") or f"Service #{service_id}"
+                ),
                 page=0,
                 header_notice=notice,
                 replace_on_error=True,
@@ -1033,23 +1137,41 @@ async def on_booking_cancel(
     *,
     nav_tracker: PageNavigationTracker | None = None,
     in_flight_bookings: set[int] | None = None,
+    user_locks: UserLockManager | None = None,
 ) -> None:
-    if isinstance(callback.message, Message):
-        user_key = _get_callback_user_key(callback, callback.message)
-        if in_flight_bookings is not None and user_key in in_flight_bookings:
-            await callback.answer(BOOKING_IN_PROGRESS_TEXT)
-            return
-        if nav_tracker is not None:
-            nav_tracker.invalidate_chat(callback.message.chat.id)
+    if not isinstance(callback.message, Message):
+        await callback.answer()
+        return
+
+    user_key = _get_callback_user_key(callback, callback.message)
+    if in_flight_bookings is not None and user_key in in_flight_bookings:
+        await callback.answer(BOOKING_IN_PROGRESS_TEXT)
+        return
 
     await callback.answer()
-    await state.clear()
-    if isinstance(callback.message, Message):
-        await _safe_edit_text(
-            callback.message,
-            "Booking cancelled. Send /start to begin again.",
-            reply_markup=None,
-        )
+
+    async def _finalize_cancel() -> bool:
+        if in_flight_bookings is not None and user_key in in_flight_bookings:
+            return False
+        if nav_tracker is not None:
+            nav_tracker.invalidate_chat(callback.message.chat.id)
+        await state.clear()
+        return True
+
+    if user_locks is not None:
+        async with user_locks.lock(user_key):
+            cancelled = await _finalize_cancel()
+    else:
+        cancelled = await _finalize_cancel()
+
+    if not cancelled:
+        return
+
+    await _safe_edit_text(
+        callback.message,
+        "Booking cancelled. Send /start to begin again.",
+        reply_markup=None,
+    )
 
 
 async def on_booking_back(
@@ -1219,6 +1341,7 @@ def build_booking_router() -> Router:
 
     nav_tracker = PageNavigationTracker()
     in_flight_bookings: set[int] = set()
+    user_locks = UserLockManager()
 
     router.message.register(
         partial(
@@ -1233,6 +1356,7 @@ def build_booking_router() -> Router:
             cmd_cancel,
             nav_tracker=nav_tracker,
             in_flight_bookings=in_flight_bookings,
+            user_locks=user_locks,
         ),
         Command("cancel"),
     )
@@ -1240,7 +1364,11 @@ def build_booking_router() -> Router:
     router.message.register(on_phone_entered, BookingStates.entering_phone)
 
     router.callback_query.register(
-        partial(on_doctors_page, nav_tracker=nav_tracker),
+        partial(
+            on_doctors_page,
+            nav_tracker=nav_tracker,
+            in_flight_bookings=in_flight_bookings,
+        ),
         F.data.startswith(DOCTORS_PAGE_PREFIX),
     )
     router.callback_query.register(
@@ -1268,11 +1396,19 @@ def build_booking_router() -> Router:
         F.data.startswith(SLOTS_PAGE_PREFIX),
     )
     router.callback_query.register(
-        partial(on_slot_selected, in_flight_bookings=in_flight_bookings),
+        partial(
+            on_slot_selected,
+            nav_tracker=nav_tracker,
+            in_flight_bookings=in_flight_bookings,
+        ),
         F.data.startswith(SLOT_PREFIX),
     )
     router.callback_query.register(
-        partial(on_booking_confirm, in_flight_bookings=in_flight_bookings),
+        partial(
+            on_booking_confirm,
+            in_flight_bookings=in_flight_bookings,
+            user_locks=user_locks,
+        ),
         F.data == ACTION_CONFIRM,
     )
     router.callback_query.register(
@@ -1288,6 +1424,7 @@ def build_booking_router() -> Router:
             on_booking_cancel,
             nav_tracker=nav_tracker,
             in_flight_bookings=in_flight_bookings,
+            user_locks=user_locks,
         ),
         F.data == ACTION_CANCEL,
     )
