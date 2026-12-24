@@ -159,6 +159,44 @@ async def test_on_doctors_page_discards_stale_response() -> None:
     assert message.edit_reply_markup.await_count == 1
     reply_markup = message.edit_reply_markup.call_args.kwargs["reply_markup"]
     assert reply_markup.inline_keyboard[0][0].callback_data == "doctor:21"
+    assert not tracker._latest
+
+
+async def test_on_doctors_page_records_token_before_callback_answer() -> None:
+    all_doctors = _make_doctors(35)
+    release_first_answer = asyncio.Event()
+    first_answer_started = asyncio.Event()
+
+    api_client = AsyncMock()
+
+    async def fake_get_doctors_page(*, limit: int, offset: int = 0) -> list[Doctor]:
+        return all_doctors[offset : offset + limit]
+
+    api_client.get_doctors_page.side_effect = fake_get_doctors_page
+    tracker = PageNavigationTracker()
+
+    cb1, message = _make_callback("doctors_page:1", chat_id=10, message_id=20)
+    cb2, _ = _make_callback("doctors_page:2", chat_id=10, message_id=20)
+    cb2.message = message
+
+    async def slow_answer() -> None:
+        first_answer_started.set()
+        await release_first_answer.wait()
+
+    cb1.answer.side_effect = slow_answer
+
+    task1 = asyncio.create_task(on_doctors_page(cb1, api_client, nav_tracker=tracker))
+    try:
+        await asyncio.wait_for(first_answer_started.wait(), timeout=2.0)
+        await on_doctors_page(cb2, api_client, nav_tracker=tracker)
+    finally:
+        release_first_answer.set()
+        await task1
+
+    assert message.edit_reply_markup.await_count == 1
+    reply_markup = message.edit_reply_markup.call_args.kwargs["reply_markup"]
+    assert reply_markup.inline_keyboard[0][0].callback_data == "doctor:21"
+    assert not tracker._latest
 
 
 async def test_on_doctors_page_api_error_acknowledges_first_and_sends_message() -> None:

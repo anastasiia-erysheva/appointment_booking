@@ -2,6 +2,7 @@ import asyncio
 import logging
 
 from aiogram import Bot, Dispatcher
+from aiogram.utils.token import TokenValidationError
 
 from appointment_booking.bot.api_client import BookingApiClient
 from appointment_booking.bot.config import bot_settings
@@ -16,7 +17,14 @@ async def run_bot() -> None:
             "Set BOT_TOKEN in your .env.bot file or environment before starting the bot."
         )
 
-    bot = Bot(token=token)
+    try:
+        bot = Bot(token=token)
+    except TokenValidationError as exc:
+        raise RuntimeError(
+            "BOT_TOKEN is not a valid Telegram bot token. "
+            "Set BOT_TOKEN in your .env.bot file or environment before starting the bot."
+        ) from exc
+
     dp = Dispatcher()
     dp.include_router(build_booking_router())
 
