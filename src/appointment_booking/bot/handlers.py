@@ -7,13 +7,10 @@ from aiogram.types import (
     Message,
 )
 
-from appointment_booking.bot.api_client import ApiClientError, BookingApiClient
-from appointment_booking.schemas import DoctorRead
-
-router = Router(name="booking")
+from appointment_booking.bot.api_client import ApiClientError, BookingApiClient, Doctor
 
 
-def build_doctors_keyboard(doctors: list[DoctorRead]) -> InlineKeyboardMarkup:
+def build_doctors_keyboard(doctors: list[Doctor]) -> InlineKeyboardMarkup:
     buttons = [
         [
             InlineKeyboardButton(
@@ -26,7 +23,6 @@ def build_doctors_keyboard(doctors: list[DoctorRead]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-@router.message(CommandStart())
 async def cmd_start(message: Message, api_client: BookingApiClient) -> None:
     try:
         doctors = await api_client.get_doctors()
@@ -49,10 +45,16 @@ async def cmd_start(message: Message, api_client: BookingApiClient) -> None:
     )
 
 
-@router.callback_query(F.data.startswith("doctor:"))
 async def on_doctor_selected(callback: CallbackQuery) -> None:
     await callback.answer()
     if callback.message is not None:
         await callback.message.answer(
             "Doctor selected! Service selection will be available in the next step."
         )
+
+
+def build_booking_router() -> Router:
+    router = Router(name="booking")
+    router.message.register(cmd_start, CommandStart())
+    router.callback_query.register(on_doctor_selected, F.data.startswith("doctor:"))
+    return router

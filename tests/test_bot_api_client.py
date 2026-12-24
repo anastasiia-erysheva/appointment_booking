@@ -1,14 +1,15 @@
 import httpx
 import pytest
 
-from appointment_booking.bot.api_client import ApiClientError, BookingApiClient
-from appointment_booking.schemas import DoctorRead
+from appointment_booking.bot.api_client import ApiClientError, BookingApiClient, Doctor
 
 
 async def test_get_doctors_success() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
         assert request.url.path == "/doctors"
+        assert request.url.params["limit"] == "100"
+        assert request.url.params["offset"] == "0"
         return httpx.Response(
             status_code=200,
             json=[
@@ -33,9 +34,41 @@ async def test_get_doctors_success() -> None:
         doctors = await api_client.get_doctors()
 
     assert doctors == [
-        DoctorRead(doctor_id=1, name="Alice Smith", specialty="Cardiologist"),
-        DoctorRead(doctor_id=2, name="Bob Jones", specialty="Dermatologist"),
+        Doctor(doctor_id=1, name="Alice Smith", specialty="Cardiologist"),
+        Doctor(doctor_id=2, name="Bob Jones", specialty="Dermatologist"),
     ]
+
+
+async def test_get_doctors_pagination() -> None:
+    all_doctors = [
+        {"doctor_id": 1, "name": "Alice Smith", "specialty": "Cardiologist"},
+        {"doctor_id": 2, "name": "Bob Jones", "specialty": "Dermatologist"},
+        {"doctor_id": 3, "name": "Carol White", "specialty": "Neurologist"},
+    ]
+    seen_requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/doctors"
+        limit = int(request.url.params["limit"])
+        offset = int(request.url.params["offset"])
+        seen_requests.append(
+            (request.url.params["limit"], request.url.params["offset"])
+        )
+        return httpx.Response(
+            status_code=200,
+            json=all_doctors[offset : offset + limit],
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with BookingApiClient(
+        base_url="http://test-api",
+        transport=transport,
+    ) as api_client:
+        doctors = await api_client.get_doctors(page_size=2)
+
+    assert seen_requests == [("2", "0"), ("2", "2")]
+    assert doctors == [Doctor.model_validate(item) for item in all_doctors]
 
 
 async def test_get_doctors_http_error() -> None:

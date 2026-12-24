@@ -3,13 +3,20 @@ from types import TracebackType
 from typing import Self
 
 import httpx
-from pydantic import TypeAdapter, ValidationError
-
-from appointment_booking.schemas import DoctorRead
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 logger = logging.getLogger(__name__)
 
-_DOCTORS_ADAPTER = TypeAdapter(list[DoctorRead])
+DEFAULT_DOCTORS_PAGE_SIZE = 100
+
+
+class Doctor(BaseModel):
+    doctor_id: int
+    name: str
+    specialty: str
+
+
+_DOCTORS_ADAPTER = TypeAdapter(list[Doctor])
 
 
 class ApiClientError(Exception):
@@ -44,11 +51,29 @@ class BookingApiClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def get_doctors(self) -> list[DoctorRead]:
+    async def get_doctors(
+        self,
+        *,
+        page_size: int = DEFAULT_DOCTORS_PAGE_SIZE,
+    ) -> list[Doctor]:
+        if page_size < 1:
+            raise ValueError("page_size must be at least 1")
+
+        doctors: list[Doctor] = []
+        offset = 0
+
         try:
-            response = await self._client.get("/doctors")
-            response.raise_for_status()
-            return _DOCTORS_ADAPTER.validate_python(response.json())
+            while True:
+                response = await self._client.get(
+                    "/doctors",
+                    params={"limit": page_size, "offset": offset},
+                )
+                response.raise_for_status()
+                page = _DOCTORS_ADAPTER.validate_python(response.json())
+                doctors.extend(page)
+                if len(page) < page_size:
+                    break
+                offset += len(page)
         except httpx.HTTPStatusError as exc:
             logger.warning(
                 "Backend returned HTTP %s for GET /doctors",
@@ -63,3 +88,5 @@ class BookingApiClient:
             raise ApiClientError(
                 "Received an unexpected response from the backend."
             ) from exc
+
+        return doctors

@@ -16,9 +16,6 @@ class Settings(BaseSettings):
 
     CLINIC_TIMEZONE: str = "Europe/Moscow"
 
-    BOT_TOKEN: str | None = None
-    API_BASE_URL: str = "http://127.0.0.1:8000"
-
     @property
     def clinic_tz(self) -> ZoneInfo:
         return ZoneInfo(self.CLINIC_TIMEZONE)
@@ -30,7 +27,7 @@ class Settings(BaseSettings):
             f"@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}"
         )
 
-    model_config = SettingsConfigDict(env_file=".env")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 
 settings = Settings()
