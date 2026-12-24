@@ -7,11 +7,13 @@ ENV/
 __pycache__/
 *.py[cod]
 *$py.class
+.ruff_cache/
 
 # Секреты и переменные окружения
 .env
 .env.*
 !.env.example
+!.env.bot.example
 
 # Настройки IDE
 .idea/
