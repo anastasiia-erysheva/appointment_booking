@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 from aiogram import Bot, Dispatcher
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -879,7 +880,9 @@ async def test_confirm_409_slot_taken_reload_failure_leaves_recovery_state() -> 
     ]
 
 
-async def test_confirm_does_not_clear_state_if_receipt_edit_fails() -> None:
+async def test_confirm_clears_state_before_receipt_edit_and_falls_back_to_answer() -> (
+    None
+):
     slots = _make_slots(1, doctor_id=1, start_id=10)
     booking = Booking(
         slot_id=10,
@@ -909,14 +912,16 @@ async def test_confirm_does_not_clear_state_if_receipt_edit_fails() -> None:
     )
 
     cb, msg = _make_callback(ACTION_CONFIRM, message_id=200)
-    msg.edit_text.side_effect = RuntimeError("Telegram edit failed")
+    msg.edit_text.side_effect = TelegramBadRequest(
+        method=AnswerCallbackQuery(callback_query_id="1"),
+        message="message can't be edited",
+    )
 
-    try:
-        await on_booking_confirm(cb, api_client, state, in_flight_bookings=set())
-    except RuntimeError:
-        pass
+    await on_booking_confirm(cb, api_client, state, in_flight_bookings=set())
 
-    assert await state.get_state() == BookingStates.confirming.state
+    assert await state.get_state() is None
+    msg.answer.assert_awaited_once()
+    assert "confirmed" in msg.answer.call_args.args[0].lower()
 
 
 async def test_booking_router_restricts_to_private_chats() -> None:
@@ -1338,3 +1343,150 @@ async def test_dispatcher_duplicate_confirm_answered_immediately_and_not_replaye
     # and the duplicate was NOT replayed.
     api_client.create_booking.assert_awaited_once()
     assert await dp.storage.get_state(key) == BookingStates.confirming.state
+
+
+async def test_confirm_submits_reviewed_snapshot_not_mutated_live_name() -> None:
+    slots = _make_slots(1, doctor_id=1, start_id=10)
+    booking = Booking(
+        slot_id=10,
+        doctor_id=1,
+        service_id=2,
+        patient_id=7,
+        room_number="101",
+        start_time=slots[0].start_time,
+        end_time=slots[0].end_time,
+        status="booked",
+        doctor=Doctor(doctor_id=1, name="Doctor 1", specialty="Spec"),
+        service=Service(service_id=2, name="Service 2", duration_minutes=30, price=500),
+        patient=Patient(patient_id=7, name="Reviewed Name", telephone="+905551234567"),
+    )
+    api_client = AsyncMock()
+    api_client.create_booking.return_value = booking
+
+    state = _make_state(user_id=77)
+    await state.set_state(BookingStates.entering_phone)
+    await state.update_data(
+        doctor_id=1,
+        doctor_label="Doctor 1",
+        service_id=2,
+        service_label="Service 2",
+        slot_id=10,
+        slot_label="Jan 10, 12:00-12:30",
+        patient_name="Reviewed Name",
+    )
+
+    phone_msg = _make_message("+905551234567", message_id=300, user_id=77)
+    await on_phone_entered(phone_msg, state)
+
+    # Simulate an overlapping write mutating live patient_name after summary was sent
+    await state.update_data(patient_name="Different Name")
+
+    cb_confirm, _ = _make_callback(ACTION_CONFIRM, message_id=300, user_id=77)
+    await on_booking_confirm(cb_confirm, api_client, state, in_flight_bookings=set())
+
+    api_client.create_booking.assert_awaited_once_with(
+        BookingRequest(
+            slot_id=10,
+            service_id=2,
+            patient_name="Reviewed Name",
+            telephone="+905551234567",
+            telegram_id="77",
+        )
+    )
+
+
+async def test_start_and_cancel_are_serialized_with_user_locks() -> None:
+    fetch_started = asyncio.Event()
+    release_fetch = asyncio.Event()
+    api_client = AsyncMock()
+
+    async def slow_doctors(*, limit: int, offset: int = 0) -> list[Doctor]:
+        fetch_started.set()
+        await release_fetch.wait()
+        return _make_doctors(2)
+
+    api_client.get_doctors_page.side_effect = slow_doctors
+
+    state = _make_state(chat_id=100, user_id=42)
+    tracker = PageNavigationTracker()
+    user_locks = UserLockManager()
+
+    start_msg = _make_message("/start", chat_id=100, message_id=200, user_id=42)
+    cancel_msg = _make_message("/cancel", chat_id=100, message_id=201, user_id=42)
+
+    start_task = asyncio.create_task(
+        cmd_start(
+            start_msg,
+            api_client,
+            state,
+            nav_tracker=tracker,
+            user_locks=user_locks,
+        )
+    )
+    cancel_task: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(fetch_started.wait(), timeout=2.0)
+        cancel_task = asyncio.create_task(
+            cmd_cancel(
+                cancel_msg,
+                state,
+                nav_tracker=tracker,
+                user_locks=user_locks,
+            )
+        )
+        await asyncio.sleep(0)
+        release_fetch.set()
+        await start_task
+        await cancel_task
+    finally:
+        release_fetch.set()
+        await start_task
+        if cancel_task is not None:
+            await cancel_task
+
+    assert await state.get_state() is None
+    assert await state.get_data() == {}
+
+
+async def test_back_paused_at_callback_answer_aborts_if_session_completed() -> None:
+    answer_paused = asyncio.Event()
+    release_answer = asyncio.Event()
+    api_client = AsyncMock()
+    tracker = PageNavigationTracker()
+
+    state = _make_state(chat_id=100, user_id=55)
+    await state.set_state(BookingStates.confirming)
+    await state.update_data(flow_message_id=200, confirm_message_id=200)
+
+    cb_back, back_msg = _make_callback(
+        ACTION_BACK, chat_id=100, message_id=200, user_id=55
+    )
+
+    async def slow_answer(*args: object, **kwargs: object) -> None:
+        answer_paused.set()
+        await release_answer.wait()
+
+    cb_back.answer.side_effect = slow_answer
+
+    task = asyncio.create_task(
+        on_booking_back(
+            cb_back,
+            api_client,
+            state,
+            nav_tracker=tracker,
+            in_flight_bookings=set(),
+        )
+    )
+    try:
+        await asyncio.wait_for(answer_paused.wait(), timeout=2.0)
+        # Confirm finishes and clears FSM while Back is paused at callback.answer()
+        await state.clear()
+        release_answer.set()
+        await task
+    finally:
+        release_answer.set()
+        await task
+
+    back_msg.edit_text.assert_not_awaited()
+    api_client.get_doctors_page.assert_not_awaited()
+    assert await state.get_state() is None

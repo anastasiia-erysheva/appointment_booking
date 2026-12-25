@@ -416,41 +416,50 @@ async def cmd_start(
     *,
     nav_tracker: PageNavigationTracker | None = None,
     in_flight_bookings: set[int] | None = None,
+    user_locks: UserLockManager | None = None,
 ) -> None:
     user_key = _get_message_user_key(message)
-    if in_flight_bookings is not None and user_key in in_flight_bookings:
-        await message.answer(BOOKING_IN_PROGRESS_TEXT)
-        return
 
-    if nav_tracker is not None:
-        nav_tracker.invalidate_chat(message.chat.id)
-    await state.clear()
-    try:
-        items = await api_client.get_doctors_page(
-            limit=DOCTORS_PER_PAGE + 1,
-            offset=0,
+    async def _run_start() -> None:
+        if in_flight_bookings is not None and user_key in in_flight_bookings:
+            await message.answer(BOOKING_IN_PROGRESS_TEXT)
+            return
+
+        if nav_tracker is not None:
+            nav_tracker.invalidate_chat(message.chat.id)
+        await state.clear()
+        try:
+            items = await api_client.get_doctors_page(
+                limit=DOCTORS_PER_PAGE + 1,
+                offset=0,
+            )
+        except ApiClientError:
+            await message.answer(UNAVAILABLE_TEXT)
+            return
+
+        if not items:
+            await message.answer(
+                "Welcome! There are currently no doctors available for booking."
+            )
+            return
+
+        has_next = len(items) > DOCTORS_PER_PAGE
+        sent = await message.answer(
+            "Welcome to the clinic booking bot! Please choose a doctor:",
+            reply_markup=build_doctors_keyboard(
+                items[:DOCTORS_PER_PAGE],
+                page=0,
+                has_next=has_next,
+            ),
         )
-    except ApiClientError:
-        await message.answer(UNAVAILABLE_TEXT)
-        return
+        await state.update_data(flow_message_id=_extract_message_id(sent))
+        await state.set_state(BookingStates.choosing_doctor)
 
-    if not items:
-        await message.answer(
-            "Welcome! There are currently no doctors available for booking."
-        )
-        return
-
-    has_next = len(items) > DOCTORS_PER_PAGE
-    sent = await message.answer(
-        "Welcome to the clinic booking bot! Please choose a doctor:",
-        reply_markup=build_doctors_keyboard(
-            items[:DOCTORS_PER_PAGE],
-            page=0,
-            has_next=has_next,
-        ),
-    )
-    await state.update_data(flow_message_id=_extract_message_id(sent))
-    await state.set_state(BookingStates.choosing_doctor)
+    if user_locks is not None:
+        async with user_locks.lock(user_key):
+            await _run_start()
+    else:
+        await _run_start()
 
 
 async def cmd_cancel(
@@ -929,12 +938,22 @@ async def on_phone_entered(message: Message, state: FSMContext) -> None:
         return
 
     data = await state.get_data()
+    snapshot = {
+        "doctor_id": data.get("doctor_id"),
+        "doctor_label": data.get("doctor_label", "N/A"),
+        "service_id": data.get("service_id"),
+        "service_label": data.get("service_label", "N/A"),
+        "slot_id": data.get("slot_id"),
+        "slot_label": data.get("slot_label", "N/A"),
+        "patient_name": data.get("patient_name"),
+        "telephone": normalized_phone,
+    }
     summary = (
         "Please review your appointment details:\n\n"
-        f"Doctor: {data.get('doctor_label', 'N/A')}\n"
-        f"Service: {data.get('service_label', 'N/A')}\n"
-        f"Time: {data.get('slot_label', 'N/A')}\n"
-        f"Patient: {data.get('patient_name', 'N/A')}\n"
+        f"Doctor: {snapshot['doctor_label']}\n"
+        f"Service: {snapshot['service_label']}\n"
+        f"Time: {snapshot['slot_label']}\n"
+        f"Patient: {snapshot['patient_name'] or 'N/A'}\n"
         f"Phone: {normalized_phone}"
     )
     sent = await message.answer(summary, reply_markup=build_confirm_keyboard())
@@ -943,6 +962,7 @@ async def on_phone_entered(message: Message, state: FSMContext) -> None:
         telephone=normalized_phone,
         flow_message_id=sent_id,
         confirm_message_id=sent_id,
+        confirm_snapshot=snapshot,
     )
     await state.set_state(BookingStates.confirming)
 
@@ -995,11 +1015,14 @@ async def on_booking_confirm(
     try:
         await callback.answer()
 
-        doctor_id = data.get("doctor_id")
-        service_id = data.get("service_id")
-        slot_id = data.get("slot_id")
-        patient_name = data.get("patient_name")
-        telephone = data.get("telephone")
+        snapshot = data.get("confirm_snapshot")
+        source = snapshot if isinstance(snapshot, dict) else data
+
+        doctor_id = source.get("doctor_id")
+        service_id = source.get("service_id")
+        slot_id = source.get("slot_id")
+        patient_name = source.get("patient_name")
+        telephone = source.get("telephone")
 
         if (
             not isinstance(doctor_id, int)
@@ -1125,8 +1148,13 @@ async def on_booking_confirm(
             f"Patient: {booking.patient.name}\n"
             f"Phone: {booking.patient.telephone}"
         )
-        await _safe_edit_text(callback.message, confirmation_text, reply_markup=None)
         await state.clear()
+        try:
+            await _safe_edit_text(
+                callback.message, confirmation_text, reply_markup=None
+            )
+        except TelegramBadRequest:
+            await callback.message.answer(confirmation_text)
     finally:
         in_flight_bookings.discard(user_key)
 
@@ -1214,14 +1242,23 @@ async def on_booking_back(
         await callback.answer(OUTDATED_MENU_TEXT)
         return
 
+    initial_state = await state.get_state()
+    if initial_state is None:
+        await callback.answer(OUTDATED_MENU_TEXT)
+        return
+
     message_key = (callback.message.chat.id, callback.message.message_id)
     request_token = nav_tracker.next_token(message_key)
     try:
         await callback.answer()
         if not nav_tracker.is_latest(message_key, request_token):
             return
+        if in_flight_bookings is not None and user_key in in_flight_bookings:
+            return
 
         current_state = await state.get_state()
+        if current_state is None or current_state != initial_state:
+            return
 
         if current_state == BookingStates.confirming.state:
             await state.update_data(
@@ -1365,6 +1402,7 @@ def build_booking_router() -> Router:
             cmd_start,
             nav_tracker=nav_tracker,
             in_flight_bookings=in_flight_bookings,
+            user_locks=user_locks,
         ),
         CommandStart(),
     )
