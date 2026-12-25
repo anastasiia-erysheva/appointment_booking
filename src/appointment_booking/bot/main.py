@@ -2,7 +2,6 @@ import asyncio
 import logging
 
 from aiogram import Bot, Dispatcher
-from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.utils.token import TokenValidationError
 
 from appointment_booking.bot.api_client import BookingApiClient
@@ -26,7 +25,7 @@ async def run_bot() -> None:
             "Set BOT_TOKEN in your .env.bot file or environment before starting the bot."
         ) from exc
 
-    dp = Dispatcher(events_isolation=SimpleEventIsolation())
+    dp = Dispatcher()
     dp.include_router(build_booking_router())
 
     async with BookingApiClient(base_url=bot_settings.API_BASE_URL) as api_client:

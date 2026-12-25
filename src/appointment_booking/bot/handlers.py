@@ -1153,6 +1153,20 @@ async def on_booking_cancel(
     async def _finalize_cancel() -> bool:
         if in_flight_bookings is not None and user_key in in_flight_bookings:
             return False
+        current_state = await state.get_state()
+        if current_state is None:
+            return False
+        data = await state.get_data()
+        expected_msg_id = data.get("flow_message_id")
+        if current_state == BookingStates.confirming.state:
+            confirm_msg_id = data.get("confirm_message_id")
+            if isinstance(confirm_msg_id, int):
+                expected_msg_id = confirm_msg_id
+        if (
+            isinstance(expected_msg_id, int)
+            and callback.message.message_id != expected_msg_id
+        ):
+            return False
         if nav_tracker is not None:
             nav_tracker.invalidate_chat(callback.message.chat.id)
         await state.clear()
@@ -1243,8 +1257,10 @@ async def on_booking_back(
                     slot_id=None,
                     slot_label=None,
                     confirm_message_id=None,
+                    visible_slot_ids=[],
                     flow_message_id=callback.message.message_id,
                 )
+                await state.set_state(BookingStates.choosing_slot)
                 await _render_slots_page(
                     callback.message,
                     api_client,
@@ -1253,6 +1269,7 @@ async def on_booking_back(
                     doctor_label=data.get("doctor_label") or f"Doctor #{doctor_id}",
                     service_label=data.get("service_label") or "Selected service",
                     page=0,
+                    replace_on_error=True,
                     nav_tracker=nav_tracker,
                     message_key=message_key,
                     request_token=request_token,

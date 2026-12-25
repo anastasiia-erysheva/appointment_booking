@@ -2,10 +2,19 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
+from aiogram import Bot, Dispatcher
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.methods import AnswerCallbackQuery
+from aiogram.types import (
+    CallbackQuery,
+    Chat,
+    InlineKeyboardMarkup,
+    Message,
+    Update,
+    User,
+)
 
 from appointment_booking.bot.api_client import (
     ApiClientError,
@@ -1185,3 +1194,147 @@ async def test_cancel_paused_at_callback_answer_does_not_cancel_started_confirm(
     assert "confirmed" in confirm_msg.edit_text.call_args.args[0].lower()
     assert await state.get_state() is None
     assert not in_flight
+
+
+async def test_cancel_after_completed_confirm_or_stale_message_does_not_edit() -> None:
+    state = _make_state(chat_id=100, user_id=55)
+    # Completed session has state=None -> Cancel must not overwrite the receipt
+    cb_after_done, msg_after_done = _make_callback(
+        ACTION_CANCEL, chat_id=100, message_id=200, user_id=55
+    )
+    await on_booking_cancel(cb_after_done, state)
+    cb_after_done.answer.assert_awaited_once_with()
+    msg_after_done.edit_text.assert_not_awaited()
+
+    # Active session on message 300 -> stale Cancel from message 200 must be ignored
+    await state.set_state(BookingStates.confirming)
+    await state.update_data(flow_message_id=300, confirm_message_id=300)
+    cb_stale, msg_stale = _make_callback(
+        ACTION_CANCEL, chat_id=100, message_id=200, user_id=55
+    )
+    await on_booking_cancel(cb_stale, state)
+    cb_stale.answer.assert_awaited_once_with()
+    msg_stale.edit_text.assert_not_awaited()
+    assert await state.get_state() == BookingStates.confirming.state
+
+
+async def test_back_from_name_entry_reload_failure_sets_choosing_slot_with_retry() -> (
+    None
+):
+    api_client = AsyncMock()
+    api_client.get_doctor_slots_page.side_effect = ApiClientError("down")
+
+    state = _make_state()
+    await state.set_state(BookingStates.entering_name)
+    await state.update_data(
+        doctor_id=1,
+        doctor_label="Doctor 1",
+        service_id=2,
+        service_label="Service 2",
+        slot_id=10,
+        slot_label="Jan 10, 12:00-12:30",
+        flow_message_id=200,
+    )
+    tracker = PageNavigationTracker()
+
+    cb_back, back_msg = _make_callback(ACTION_BACK, message_id=200)
+    await on_booking_back(cb_back, api_client, state, nav_tracker=tracker)
+
+    assert await state.get_state() == BookingStates.choosing_slot.state
+    data = await state.get_data()
+    assert data["slot_id"] is None
+    back_msg.edit_text.assert_awaited_once()
+    markup = back_msg.edit_text.call_args.kwargs["reply_markup"]
+    assert markup.inline_keyboard[0][0].text == "Retry"
+    assert markup.inline_keyboard[0][0].callback_data == f"{SLOTS_PAGE_PREFIX}0"
+    assert [btn.callback_data for btn in markup.inline_keyboard[-1]] == [
+        ACTION_BACK,
+        ACTION_CANCEL,
+    ]
+
+
+async def test_dispatcher_duplicate_confirm_answered_immediately_and_not_replayed() -> (
+    None
+):
+    post_started = asyncio.Event()
+    release_post = asyncio.Event()
+
+    api_client = AsyncMock()
+
+    async def slow_failing_create(payload: BookingRequest) -> Booking:
+        post_started.set()
+        await release_post.wait()
+        raise ApiClientError("temporary backend outage")
+
+    api_client.create_booking.side_effect = slow_failing_create
+
+    dp = Dispatcher()
+    dp.include_router(build_booking_router())
+
+    bot = AsyncMock(spec=Bot)
+    bot.id = 1
+    bot.return_value = True
+
+    key = StorageKey(bot_id=1, chat_id=100, user_id=55)
+    await dp.storage.set_state(key, BookingStates.confirming)
+    await dp.storage.set_data(
+        key,
+        {
+            "doctor_id": 1,
+            "doctor_label": "Doctor 1",
+            "service_id": 2,
+            "service_label": "Service 2",
+            "slot_id": 10,
+            "slot_label": "Jan 10, 12:00-12:30",
+            "patient_name": "Jane Doe",
+            "telephone": "+905551234567",
+            "flow_message_id": 200,
+            "confirm_message_id": 200,
+        },
+    )
+
+    def _make_confirm_update(update_id: int, cb_id: str) -> Update:
+        return Update(
+            update_id=update_id,
+            callback_query=CallbackQuery(
+                id=cb_id,
+                from_user=User(id=55, is_bot=False, first_name="Jane"),
+                chat_instance="inst",
+                data=ACTION_CONFIRM,
+                message=Message(
+                    message_id=200,
+                    date=datetime(2027, 1, 10, 9, 0, tzinfo=UTC),
+                    chat=Chat(id=100, type="private"),
+                    text="Please review your appointment details:",
+                ),
+            ),
+        )
+
+    update1 = _make_confirm_update(1, "cb-1")
+    update2 = _make_confirm_update(2, "cb-2")
+
+    task1 = asyncio.create_task(dp.feed_update(bot, update1, api_client=api_client))
+    try:
+        await asyncio.wait_for(post_started.wait(), timeout=2.0)
+        # Duplicate Confirm completes immediately without waiting for task1
+        await asyncio.wait_for(
+            dp.feed_update(bot, update2, api_client=api_client),
+            timeout=2.0,
+        )
+        answer_calls = [
+            call.args[0]
+            for call in bot.call_args_list
+            if isinstance(call.args[0], AnswerCallbackQuery)
+        ]
+        assert any(
+            call.callback_query_id == "cb-2" and call.text == BOOKING_IN_PROGRESS_TEXT
+            for call in answer_calls
+        )
+    finally:
+        release_post.set()
+        await task1
+
+    # First POST failed with ApiClientError (retaining confirming),
+    # and the duplicate was NOT replayed.
+    api_client.create_booking.assert_awaited_once()
+    assert await dp.storage.get_state(key) == BookingStates.confirming.state
