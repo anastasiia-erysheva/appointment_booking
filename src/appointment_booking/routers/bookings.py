@@ -80,6 +80,17 @@ async def _update_patient_data(
     session: AsyncSession, patient: Patient, payload: BookingCreate
 ) -> None:
     """Store updated data of an existing patient; never overwrite contacts with None."""
+    if (
+        patient.telegram_id is not None
+        and payload.telegram_id is not None
+        and payload.telegram_id != patient.telegram_id
+    ):
+        raise AppError(
+            status.HTTP_409_CONFLICT,
+            ErrorCode.PATIENT_TELEGRAM_CONFLICT,
+            "Unable to complete booking",
+        )
+
     new_email = payload.email if payload.email != patient.email else None
     new_telegram = (
         payload.telegram_id if payload.telegram_id != patient.telegram_id else None
@@ -205,6 +216,7 @@ async def create_booking(
             if booked_patient is not None and (
                 booked_patient.telephone == payload.telephone
                 and slot.service_id == payload.service_id
+                and booked_patient.telegram_id == payload.telegram_id
             ):
                 # Idempotent retry of an already completed booking.
                 response.status_code = status.HTTP_200_OK
