@@ -714,6 +714,10 @@ async def on_service_selected(
         await callback.answer(BOOKING_IN_PROGRESS_TEXT)
         return
 
+    if await state.get_state() != BookingStates.choosing_service.state:
+        await callback.answer(OUTDATED_MENU_TEXT)
+        return
+
     data = await state.get_data()
     flow_message_id = data.get("flow_message_id")
     if (
@@ -789,6 +793,10 @@ async def on_slots_page(
     user_key = _get_callback_user_key(callback, callback.message)
     if in_flight_bookings is not None and user_key in in_flight_bookings:
         await callback.answer(BOOKING_IN_PROGRESS_TEXT)
+        return
+
+    if await state.get_state() != BookingStates.choosing_slot.state:
+        await callback.answer(OUTDATED_MENU_TEXT)
         return
 
     data = await state.get_data()
@@ -903,68 +911,101 @@ async def on_slot_selected(
     )
 
 
-async def on_name_entered(message: Message, state: FSMContext) -> None:
-    cleaned_name = validate_patient_name(message.text or "")
-    if cleaned_name is None:
+async def on_name_entered(
+    message: Message,
+    state: FSMContext,
+    *,
+    user_locks: UserLockManager | None = None,
+) -> None:
+    user_key = _get_message_user_key(message)
+
+    async def _run() -> None:
+        if await state.get_state() != BookingStates.entering_name.state:
+            return
+        cleaned_name = validate_patient_name(message.text or "")
+        if cleaned_name is None:
+            sent = await message.answer(
+                "Please enter a valid name (2-100 characters, letters, spaces, "
+                "and hyphens only).",
+                reply_markup=build_back_cancel_keyboard(),
+            )
+            await state.update_data(flow_message_id=_extract_message_id(sent))
+            return
+
         sent = await message.answer(
-            "Please enter a valid name (2-100 characters, letters, spaces, "
-            "and hyphens only).",
+            "Please enter your phone number in international format "
+            "(e.g., +905551234567):",
             reply_markup=build_back_cancel_keyboard(),
         )
-        await state.update_data(flow_message_id=_extract_message_id(sent))
-        return
-
-    sent = await message.answer(
-        "Please enter your phone number in international format (e.g., +905551234567):",
-        reply_markup=build_back_cancel_keyboard(),
-    )
-    await state.update_data(
-        patient_name=cleaned_name,
-        flow_message_id=_extract_message_id(sent),
-        confirm_message_id=None,
-    )
-    await state.set_state(BookingStates.entering_phone)
-
-
-async def on_phone_entered(message: Message, state: FSMContext) -> None:
-    normalized_phone = normalize_telephone(message.text or "")
-    if normalized_phone is None:
-        sent = await message.answer(
-            "Please enter a valid phone number in international E.164 format "
-            "(e.g., +905551234567).",
-            reply_markup=build_back_cancel_keyboard(),
+        await state.update_data(
+            patient_name=cleaned_name,
+            flow_message_id=_extract_message_id(sent),
+            confirm_message_id=None,
         )
-        await state.update_data(flow_message_id=_extract_message_id(sent))
-        return
+        await state.set_state(BookingStates.entering_phone)
 
-    data = await state.get_data()
-    snapshot = {
-        "doctor_id": data.get("doctor_id"),
-        "doctor_label": data.get("doctor_label", "N/A"),
-        "service_id": data.get("service_id"),
-        "service_label": data.get("service_label", "N/A"),
-        "slot_id": data.get("slot_id"),
-        "slot_label": data.get("slot_label", "N/A"),
-        "patient_name": data.get("patient_name"),
-        "telephone": normalized_phone,
-    }
-    summary = (
-        "Please review your appointment details:\n\n"
-        f"Doctor: {snapshot['doctor_label']}\n"
-        f"Service: {snapshot['service_label']}\n"
-        f"Time: {snapshot['slot_label']}\n"
-        f"Patient: {snapshot['patient_name'] or 'N/A'}\n"
-        f"Phone: {normalized_phone}"
-    )
-    sent = await message.answer(summary, reply_markup=build_confirm_keyboard())
-    sent_id = _extract_message_id(sent)
-    await state.update_data(
-        telephone=normalized_phone,
-        flow_message_id=sent_id,
-        confirm_message_id=sent_id,
-        confirm_snapshot=snapshot,
-    )
-    await state.set_state(BookingStates.confirming)
+    if user_locks is not None:
+        async with user_locks.lock(user_key):
+            await _run()
+    else:
+        await _run()
+
+
+async def on_phone_entered(
+    message: Message,
+    state: FSMContext,
+    *,
+    user_locks: UserLockManager | None = None,
+) -> None:
+    user_key = _get_message_user_key(message)
+
+    async def _run() -> None:
+        if await state.get_state() != BookingStates.entering_phone.state:
+            return
+        normalized_phone = normalize_telephone(message.text or "")
+        if normalized_phone is None:
+            sent = await message.answer(
+                "Please enter a valid phone number in international E.164 format "
+                "(e.g., +905551234567).",
+                reply_markup=build_back_cancel_keyboard(),
+            )
+            await state.update_data(flow_message_id=_extract_message_id(sent))
+            return
+
+        data = await state.get_data()
+        snapshot = {
+            "doctor_id": data.get("doctor_id"),
+            "doctor_label": data.get("doctor_label", "N/A"),
+            "service_id": data.get("service_id"),
+            "service_label": data.get("service_label", "N/A"),
+            "slot_id": data.get("slot_id"),
+            "slot_label": data.get("slot_label", "N/A"),
+            "patient_name": data.get("patient_name"),
+            "telephone": normalized_phone,
+        }
+        summary = (
+            "Please review your appointment details:\n\n"
+            f"Doctor: {snapshot['doctor_label']}\n"
+            f"Service: {snapshot['service_label']}\n"
+            f"Time: {snapshot['slot_label']}\n"
+            f"Patient: {snapshot['patient_name'] or 'N/A'}\n"
+            f"Phone: {normalized_phone}"
+        )
+        sent = await message.answer(summary, reply_markup=build_confirm_keyboard())
+        sent_id = _extract_message_id(sent)
+        await state.update_data(
+            telephone=normalized_phone,
+            flow_message_id=sent_id,
+            confirm_message_id=sent_id,
+            confirm_snapshot=snapshot,
+        )
+        await state.set_state(BookingStates.confirming)
+
+    if user_locks is not None:
+        async with user_locks.lock(user_key):
+            await _run()
+    else:
+        await _run()
 
 
 async def on_booking_confirm(
@@ -1415,8 +1456,14 @@ def build_booking_router() -> Router:
         ),
         Command("cancel"),
     )
-    router.message.register(on_name_entered, BookingStates.entering_name)
-    router.message.register(on_phone_entered, BookingStates.entering_phone)
+    router.message.register(
+        partial(on_name_entered, user_locks=user_locks),
+        BookingStates.entering_name,
+    )
+    router.message.register(
+        partial(on_phone_entered, user_locks=user_locks),
+        BookingStates.entering_phone,
+    )
 
     router.callback_query.register(
         partial(

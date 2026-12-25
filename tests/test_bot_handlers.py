@@ -461,6 +461,7 @@ async def test_no_free_slots_shows_english_message_with_back_cancel() -> None:
     api_client.get_doctor_slots_page.return_value = []
 
     state = _make_state()
+    await state.set_state(BookingStates.choosing_service)
     await state.update_data(doctor_id=1, doctor_label="Doctor 1")
     tracker = PageNavigationTracker()
 
@@ -497,6 +498,7 @@ async def test_on_slots_page_pagination_and_stale_discard() -> None:
     api_client.get_doctor_slots_page.side_effect = fake_slots
 
     state = _make_state()
+    await state.set_state(BookingStates.choosing_slot)
     await state.update_data(
         doctor_id=1, doctor_label="Doctor 1", service_label="Service 1"
     )
@@ -1490,3 +1492,82 @@ async def test_back_paused_at_callback_answer_aborts_if_session_completed() -> N
     back_msg.edit_text.assert_not_awaited()
     api_client.get_doctors_page.assert_not_awaited()
     assert await state.get_state() is None
+
+
+async def test_service_and_slots_page_callbacks_rejected_outside_matching_state() -> (
+    None
+):
+    api_client = AsyncMock()
+    tracker = PageNavigationTracker()
+    state = _make_state()
+    await state.set_state(BookingStates.entering_name)
+    await state.update_data(doctor_id=1, service_id=2, flow_message_id=200)
+
+    cb_srv, srv_msg = _make_callback("service:2", message_id=200)
+    await on_service_selected(cb_srv, api_client, state, nav_tracker=tracker)
+    cb_srv.answer.assert_awaited_once_with(OUTDATED_MENU_TEXT)
+    srv_msg.edit_text.assert_not_awaited()
+    assert await state.get_state() == BookingStates.entering_name.state
+
+    cb_page, page_msg = _make_callback("slots_page:1", message_id=200)
+    await on_slots_page(cb_page, api_client, state, nav_tracker=tracker)
+    cb_page.answer.assert_awaited_once_with(OUTDATED_MENU_TEXT)
+    page_msg.edit_text.assert_not_awaited()
+    assert await state.get_state() == BookingStates.entering_name.state
+
+
+async def test_phone_entry_and_cancel_are_serialized_with_user_locks() -> None:
+    send_started = asyncio.Event()
+    release_send = asyncio.Event()
+
+    state = _make_state(chat_id=100, user_id=42)
+    await state.set_state(BookingStates.entering_phone)
+    await state.update_data(
+        doctor_id=1,
+        doctor_label="Doctor 1",
+        service_id=2,
+        service_label="Service 2",
+        slot_id=10,
+        slot_label="Jan 10, 12:00-12:30",
+        patient_name="Jane Doe",
+    )
+
+    user_locks = UserLockManager()
+    tracker = PageNavigationTracker()
+
+    phone_msg = _make_message("+905551234567", chat_id=100, message_id=300, user_id=42)
+
+    async def slow_answer(*args: object, **kwargs: object) -> MagicMock:
+        send_started.set()
+        await release_send.wait()
+        return MagicMock(message_id=300)
+
+    phone_msg.answer.side_effect = slow_answer
+    cancel_msg = _make_message("/cancel", chat_id=100, message_id=301, user_id=42)
+
+    phone_task = asyncio.create_task(
+        on_phone_entered(phone_msg, state, user_locks=user_locks)
+    )
+    cancel_task: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(send_started.wait(), timeout=2.0)
+        cancel_task = asyncio.create_task(
+            cmd_cancel(
+                cancel_msg,
+                state,
+                nav_tracker=tracker,
+                user_locks=user_locks,
+            )
+        )
+        await asyncio.sleep(0)
+        release_send.set()
+        await phone_task
+        await cancel_task
+    finally:
+        release_send.set()
+        await phone_task
+        if cancel_task is not None:
+            await cancel_task
+
+    assert await state.get_state() is None
+    assert await state.get_data() == {}
