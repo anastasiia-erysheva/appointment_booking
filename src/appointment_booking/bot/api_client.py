@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime
 from types import TracebackType
 from typing import Self
 
@@ -16,11 +17,89 @@ class Doctor(BaseModel):
     specialty: str
 
 
+class Service(BaseModel):
+    service_id: int
+    name: str
+    duration_minutes: int
+    price: int
+
+
+class Slot(BaseModel):
+    slot_id: int
+    doctor_id: int
+    room_number: str
+    start_time: datetime
+    end_time: datetime
+    status: str
+
+
+class Patient(BaseModel):
+    patient_id: int
+    name: str
+    telephone: str
+
+
+class BookingRequest(BaseModel):
+    slot_id: int
+    service_id: int
+    patient_name: str
+    telephone: str
+    telegram_id: str | None = None
+
+
+class Booking(BaseModel):
+    slot_id: int
+    doctor_id: int
+    service_id: int
+    patient_id: int
+    room_number: str
+    start_time: datetime
+    end_time: datetime
+    status: str
+    cancel_token: str | None = None
+    doctor: Doctor
+    service: Service
+    patient: Patient
+
+
 _DOCTORS_ADAPTER = TypeAdapter(list[Doctor])
+_SERVICES_ADAPTER = TypeAdapter(list[Service])
+_SLOTS_ADAPTER = TypeAdapter(list[Slot])
 
 
 class ApiClientError(Exception):
     """Raised when a backend API request fails or returns invalid data."""
+
+
+class BookingConflictError(ApiClientError):
+    """Raised when a booking request conflicts with current state (HTTP 409)."""
+
+    def __init__(self, message: str, *, error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
+class BookingValidationError(ApiClientError):
+    """Raised when a booking request is rejected as invalid or stale (HTTP 404/422)."""
+
+    def __init__(self, message: str, *, error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
+def _extract_error_code(response: httpx.Response) -> str | None:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    detail = body.get("detail")
+    if isinstance(detail, dict):
+        code = detail.get("code")
+        if isinstance(code, str):
+            return code
+    return None
 
 
 class BookingApiClient:
@@ -103,3 +182,121 @@ class BookingApiClient:
             offset += len(page)
 
         return doctors
+
+    async def get_doctor_services(self, doctor_id: int) -> list[Service]:
+        if doctor_id < 1:
+            raise ValueError("doctor_id must be at least 1")
+
+        try:
+            response = await self._client.get(f"/doctors/{doctor_id}/services")
+            response.raise_for_status()
+            return _SERVICES_ADAPTER.validate_python(response.json())
+        except httpx.HTTPStatusError as exc:
+            logger.warning(
+                "Backend returned HTTP %s for GET /doctors/%s/services",
+                exc.response.status_code,
+                doctor_id,
+            )
+            raise ApiClientError("Backend service returned an error.") from exc
+        except httpx.RequestError as exc:
+            logger.warning(
+                "Network error while calling GET /doctors/%s/services: %s",
+                doctor_id,
+                exc,
+            )
+            raise ApiClientError("Unable to reach the backend service.") from exc
+        except (ValueError, ValidationError) as exc:
+            logger.warning(
+                "Invalid response payload from GET /doctors/%s/services: %s",
+                doctor_id,
+                exc,
+            )
+            raise ApiClientError(
+                "Received an unexpected response from the backend."
+            ) from exc
+
+    async def get_doctor_slots_page(
+        self,
+        doctor_id: int,
+        *,
+        limit: int,
+        offset: int = 0,
+        only_free: bool = True,
+    ) -> list[Slot]:
+        if doctor_id < 1:
+            raise ValueError("doctor_id must be at least 1")
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        if offset < 0:
+            raise ValueError("offset must be non-negative")
+
+        try:
+            response = await self._client.get(
+                f"/doctors/{doctor_id}/slots",
+                params={
+                    "only_free": only_free,
+                    "limit": limit,
+                    "offset": offset,
+                },
+            )
+            response.raise_for_status()
+            return _SLOTS_ADAPTER.validate_python(response.json())
+        except httpx.HTTPStatusError as exc:
+            logger.warning(
+                "Backend returned HTTP %s for GET /doctors/%s/slots",
+                exc.response.status_code,
+                doctor_id,
+            )
+            raise ApiClientError("Backend service returned an error.") from exc
+        except httpx.RequestError as exc:
+            logger.warning(
+                "Network error while calling GET /doctors/%s/slots: %s",
+                doctor_id,
+                exc,
+            )
+            raise ApiClientError("Unable to reach the backend service.") from exc
+        except (ValueError, ValidationError) as exc:
+            logger.warning(
+                "Invalid response payload from GET /doctors/%s/slots: %s",
+                doctor_id,
+                exc,
+            )
+            raise ApiClientError(
+                "Received an unexpected response from the backend."
+            ) from exc
+
+    async def create_booking(self, payload: BookingRequest) -> Booking:
+        try:
+            response = await self._client.post(
+                "/bookings",
+                json=payload.model_dump(exclude_none=True),
+            )
+            response.raise_for_status()
+            return Booking.model_validate(response.json())
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            error_code = _extract_error_code(exc.response)
+            logger.warning(
+                "Backend returned HTTP %s (code=%s) for POST /bookings",
+                status_code,
+                error_code,
+            )
+            if status_code == 409:
+                raise BookingConflictError(
+                    "Booking conflict occurred.",
+                    error_code=error_code,
+                ) from exc
+            if status_code in (404, 422):
+                raise BookingValidationError(
+                    "Booking request could not be processed.",
+                    error_code=error_code,
+                ) from exc
+            raise ApiClientError("Backend service returned an error.") from exc
+        except httpx.RequestError as exc:
+            logger.warning("Network error while calling POST /bookings: %s", exc)
+            raise ApiClientError("Unable to reach the backend service.") from exc
+        except (ValueError, ValidationError) as exc:
+            logger.warning("Invalid response payload from POST /bookings: %s", exc)
+            raise ApiClientError(
+                "Received an unexpected response from the backend."
+            ) from exc
