@@ -11,8 +11,11 @@ from aiogram.methods import AnswerCallbackQuery
 from aiogram.types import (
     CallbackQuery,
     Chat,
+    Contact,
     InlineKeyboardMarkup,
     Message,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
     Update,
     User,
 )
@@ -35,6 +38,7 @@ from appointment_booking.bot.handlers import (
     BOOKING_IN_PROGRESS_TEXT,
     DOCTORS_PER_PAGE,
     OUTDATED_MENU_TEXT,
+    SHARE_CONTACT_BUTTON_TEXT,
     SLOTS_PAGE_PREFIX,
     SLOTS_PER_PAGE,
     PageNavigationTracker,
@@ -46,6 +50,7 @@ from appointment_booking.bot.handlers import (
     on_booking_back,
     on_booking_cancel,
     on_booking_confirm,
+    on_contact_entered,
     on_doctor_selected,
     on_doctors_page,
     on_name_entered,
@@ -1571,3 +1576,527 @@ async def test_phone_entry_and_cancel_are_serialized_with_user_locks() -> None:
 
     assert await state.get_state() is None
     assert await state.get_data() == {}
+
+
+def _make_contact_message(
+    phone_number: str,
+    *,
+    contact_user_id: int | None,
+    from_user_id: int = 42,
+    chat_id: int = 100,
+    message_id: int = 300,
+) -> AsyncMock:
+    message = _make_message(
+        "",
+        chat_id=chat_id,
+        message_id=message_id,
+        user_id=from_user_id,
+    )
+    message.text = None
+    message.contact = Contact(
+        phone_number=phone_number,
+        first_name="Jane",
+        user_id=contact_user_id,
+    )
+    return message
+
+
+async def test_entering_phone_shows_share_contact_reply_keyboard() -> None:
+    state = _make_state()
+    await state.set_state(BookingStates.entering_name)
+
+    name_msg = _make_message("Jane Doe")
+    await on_name_entered(name_msg, state)
+
+    assert await state.get_state() == BookingStates.entering_phone.state
+    reply_markups = [
+        call.kwargs.get("reply_markup") for call in name_msg.answer.call_args_list
+    ]
+    reply_kb = next(
+        (m for m in reply_markups if isinstance(m, ReplyKeyboardMarkup)),
+        None,
+    )
+    assert reply_kb is not None
+    assert reply_kb.keyboard[0][0].text == SHARE_CONTACT_BUTTON_TEXT
+    assert reply_kb.keyboard[0][0].request_contact is True
+
+
+async def test_on_contact_entered_accepts_own_contact_and_removes_keyboard() -> None:
+    for raw_phone in ("+905551234567", "905551234567"):
+        state = _make_state(user_id=42)
+        await state.set_state(BookingStates.entering_phone)
+        await state.update_data(
+            doctor_id=1,
+            doctor_label="Doctor 1",
+            service_id=2,
+            service_label="Service 2",
+            slot_id=10,
+            slot_label="Jan 10, 12:00-12:30",
+            patient_name="Jane Doe",
+        )
+
+        contact_msg = _make_contact_message(
+            raw_phone,
+            contact_user_id=42,
+            from_user_id=42,
+        )
+        await on_contact_entered(contact_msg, state)
+
+        assert await state.get_state() == BookingStates.confirming.state
+        data = await state.get_data()
+        assert data["telephone"] == "+905551234567"
+
+        reply_markups = [
+            call.kwargs.get("reply_markup")
+            for call in contact_msg.answer.call_args_list
+        ]
+        assert isinstance(reply_markups[0], InlineKeyboardMarkup)
+        assert isinstance(reply_markups[-1], ReplyKeyboardRemove)
+        assert "+905551234567" in contact_msg.answer.call_args_list[0].args[0]
+
+
+async def test_on_contact_entered_rejects_foreign_contact_and_none_user_id() -> None:
+    for contact_user_id in (999, None):
+        state = _make_state(user_id=42)
+        await state.set_state(BookingStates.entering_phone)
+        await state.update_data(patient_name="Jane Doe")
+
+        contact_msg = _make_contact_message(
+            "+905551234567",
+            contact_user_id=contact_user_id,
+            from_user_id=42,
+        )
+        await on_contact_entered(contact_msg, state)
+
+        assert await state.get_state() == BookingStates.entering_phone.state
+        data = await state.get_data()
+        assert "telephone" not in data
+        contact_msg.answer.assert_awaited_once()
+        assert "own phone number" in contact_msg.answer.call_args.args[0].lower()
+        assert isinstance(
+            contact_msg.answer.call_args.kwargs.get("reply_markup"),
+            ReplyKeyboardMarkup,
+        )
+
+
+async def test_manual_phone_entry_still_works_and_removes_reply_keyboard() -> None:
+    state = _make_state(user_id=42)
+    await state.set_state(BookingStates.entering_phone)
+    await state.update_data(
+        doctor_id=1,
+        doctor_label="Doctor 1",
+        service_id=2,
+        service_label="Service 2",
+        slot_id=10,
+        slot_label="Jan 10, 12:00-12:30",
+        patient_name="Jane Doe",
+    )
+
+    phone_msg = _make_message("+90 (555) 123-45-67", user_id=42)
+    await on_phone_entered(phone_msg, state)
+
+    assert await state.get_state() == BookingStates.confirming.state
+    data = await state.get_data()
+    assert data["telephone"] == "+905551234567"
+    reply_markups = [
+        call.kwargs.get("reply_markup") for call in phone_msg.answer.call_args_list
+    ]
+    assert isinstance(reply_markups[0], InlineKeyboardMarkup)
+    assert isinstance(reply_markups[-1], ReplyKeyboardRemove)
+
+
+async def test_cancel_and_back_from_entering_phone_remove_reply_keyboard() -> None:
+    # 1. /cancel removes ReplyKeyboard
+    state = _make_state(user_id=42)
+    await state.set_state(BookingStates.entering_phone)
+    cancel_cmd_msg = _make_message("/cancel", user_id=42)
+    await cmd_cancel(cancel_cmd_msg, state)
+    assert await state.get_state() is None
+    assert isinstance(
+        cancel_cmd_msg.answer.call_args.kwargs.get("reply_markup"),
+        ReplyKeyboardRemove,
+    )
+
+    # 2. Inline Cancel during entering_phone removes ReplyKeyboard
+    await state.set_state(BookingStates.entering_phone)
+    await state.update_data(flow_message_id=200)
+    cb_cancel, cancel_cb_msg = _make_callback(ACTION_CANCEL, message_id=200, user_id=42)
+    await on_booking_cancel(cb_cancel, state)
+    assert await state.get_state() is None
+    assert isinstance(
+        cancel_cb_msg.answer.call_args.kwargs.get("reply_markup"),
+        ReplyKeyboardRemove,
+    )
+
+    # 3. Inline Back from entering_phone -> entering_name removes ReplyKeyboard
+    api_client = AsyncMock()
+    tracker = PageNavigationTracker()
+    await state.set_state(BookingStates.entering_phone)
+    await state.update_data(flow_message_id=200)
+    cb_back, back_msg = _make_callback(ACTION_BACK, message_id=200, user_id=42)
+    await on_booking_back(cb_back, api_client, state, nav_tracker=tracker)
+    assert await state.get_state() == BookingStates.entering_name.state
+    assert isinstance(
+        back_msg.answer.call_args.kwargs.get("reply_markup"),
+        ReplyKeyboardRemove,
+    )
+
+
+async def test_dispatcher_routes_contact_message_in_entering_phone_state() -> None:
+    dp = Dispatcher()
+    dp.include_router(build_booking_router())
+
+    bot = AsyncMock(spec=Bot)
+    bot.id = 1
+    bot.return_value = MagicMock(message_id=400)
+
+    key = StorageKey(bot_id=1, chat_id=100, user_id=55)
+    await dp.storage.set_state(key, BookingStates.entering_phone)
+    await dp.storage.set_data(
+        key,
+        {
+            "doctor_id": 1,
+            "doctor_label": "Doctor 1",
+            "service_id": 2,
+            "service_label": "Service 2",
+            "slot_id": 10,
+            "slot_label": "Jan 10, 12:00-12:30",
+            "patient_name": "Jane Doe",
+        },
+    )
+
+    update = Update(
+        update_id=1,
+        message=Message(
+            message_id=300,
+            date=datetime(2027, 1, 10, 9, 0, tzinfo=UTC),
+            chat=Chat(id=100, type="private"),
+            from_user=User(id=55, is_bot=False, first_name="Jane"),
+            contact=Contact(
+                phone_number="905551234567",
+                first_name="Jane",
+                user_id=55,
+            ),
+        ),
+    )
+
+    await dp.feed_update(bot, update, api_client=AsyncMock())
+
+    assert await dp.storage.get_state(key) == BookingStates.confirming.state
+    stored_data = await dp.storage.get_data(key)
+    assert stored_data["telephone"] == "+905551234567"
+
+
+async def test_cmd_cancel_without_locks_during_phone_entry_sends_only_cancel() -> None:
+    state = _make_state(user_id=42)
+    await state.set_state(BookingStates.entering_phone)
+
+    cancel_msg = _make_message("/cancel", user_id=42)
+    await cmd_cancel(cancel_msg, state)
+
+    assert await state.get_state() is None
+    cancel_msg.answer.assert_awaited_once()
+    assert "cancelled" in cancel_msg.answer.call_args.args[0].lower()
+    assert isinstance(
+        cancel_msg.answer.call_args.kwargs.get("reply_markup"),
+        ReplyKeyboardRemove,
+    )
+
+
+async def test_cmd_start_always_removes_reply_keyboard_even_without_fsm_state() -> None:
+    api_client = AsyncMock()
+    api_client.get_doctors_page.return_value = _make_doctors(2)
+    state = _make_state(user_id=42)
+
+    start_msg = _make_message("/start", user_id=42)
+    await cmd_start(start_msg, api_client, state)
+
+    assert await state.get_state() == BookingStates.choosing_doctor.state
+    reply_markups = [
+        call.kwargs.get("reply_markup") for call in start_msg.answer.call_args_list
+    ]
+    assert any(isinstance(m, ReplyKeyboardRemove) for m in reply_markups)
+    assert isinstance(reply_markups[-1], InlineKeyboardMarkup)
+
+
+async def test_on_name_entered_preserves_transition_if_share_prompt_fails() -> None:
+    state = _make_state(user_id=42)
+    await state.set_state(BookingStates.entering_name)
+
+    name_msg = _make_message("Jane Doe", message_id=250, user_id=42)
+    name_msg.answer.side_effect = [
+        MagicMock(message_id=251),
+        TelegramBadRequest(
+            method=AnswerCallbackQuery(callback_query_id="1"),
+            message="temporary error",
+        ),
+    ]
+
+    await on_name_entered(name_msg, state)
+
+    assert await state.get_state() == BookingStates.entering_phone.state
+    data = await state.get_data()
+    assert data["patient_name"] == "Jane Doe"
+    assert data["flow_message_id"] == 251
+
+
+async def test_phone_transition_order_handles_summary_and_removal_failures() -> None:
+    # 1. Summary send fails -> state stays entering_phone, keyboard is not removed
+    state = _make_state(user_id=42)
+    await state.set_state(BookingStates.entering_phone)
+    await state.update_data(patient_name="Jane Doe")
+
+    phone_msg = _make_message("+905551234567", user_id=42)
+    phone_msg.answer.side_effect = TelegramBadRequest(
+        method=AnswerCallbackQuery(callback_query_id="1"),
+        message="summary failed",
+    )
+
+    try:
+        await on_phone_entered(phone_msg, state)
+    except TelegramBadRequest:
+        pass
+    assert await state.get_state() == BookingStates.entering_phone.state
+    phone_msg.answer.assert_awaited_once()
+
+    # 2. Summary succeeds, ReplyKeyboardRemove fails -> state is confirming
+    phone_msg_ok = _make_message("+905551234567", message_id=310, user_id=42)
+    phone_msg_ok.answer.side_effect = [
+        MagicMock(message_id=311),
+        TelegramBadRequest(
+            method=AnswerCallbackQuery(callback_query_id="1"),
+            message="remove failed",
+        ),
+    ]
+    await on_phone_entered(phone_msg_ok, state)
+    assert await state.get_state() == BookingStates.confirming.state
+    data = await state.get_data()
+    assert data["confirm_message_id"] == 311
+
+
+async def test_cancel_and_back_remove_reply_keyboard_even_when_edit_fails() -> None:
+    bad_edit = TelegramBadRequest(
+        method=AnswerCallbackQuery(callback_query_id="1"),
+        message="message can't be edited",
+    )
+
+    # 1. Inline Cancel from entering_phone
+    state = _make_state(user_id=42)
+    await state.set_state(BookingStates.entering_phone)
+    await state.update_data(flow_message_id=200)
+    cb_cancel, cancel_msg = _make_callback(ACTION_CANCEL, message_id=200, user_id=42)
+    cancel_msg.edit_text.side_effect = bad_edit
+
+    try:
+        await on_booking_cancel(cb_cancel, state)
+    except TelegramBadRequest:
+        pass
+
+    assert await state.get_state() is None
+    assert isinstance(
+        cancel_msg.answer.call_args.kwargs.get("reply_markup"),
+        ReplyKeyboardRemove,
+    )
+
+    # 2. Inline Back from entering_phone -> entering_name
+    api_client = AsyncMock()
+    tracker = PageNavigationTracker()
+    await state.set_state(BookingStates.entering_phone)
+    await state.update_data(flow_message_id=200)
+    cb_back, back_msg = _make_callback(ACTION_BACK, message_id=200, user_id=42)
+    back_msg.edit_text.side_effect = bad_edit
+
+    try:
+        await on_booking_back(cb_back, api_client, state, nav_tracker=tracker)
+    except TelegramBadRequest:
+        pass
+
+    assert await state.get_state() == BookingStates.entering_name.state
+    assert isinstance(
+        back_msg.answer.call_args.kwargs.get("reply_markup"),
+        ReplyKeyboardRemove,
+    )
+
+
+async def test_back_to_phone_and_cancel_are_serialized_with_user_locks() -> None:
+    edit_started = asyncio.Event()
+    release_edit = asyncio.Event()
+    api_client = AsyncMock()
+    tracker = PageNavigationTracker()
+    user_locks = UserLockManager()
+
+    state = _make_state(chat_id=100, user_id=42)
+    await state.set_state(BookingStates.confirming)
+    await state.update_data(flow_message_id=200, confirm_message_id=200)
+
+    cb_back, back_msg = _make_callback(
+        ACTION_BACK, chat_id=100, message_id=200, user_id=42
+    )
+    events: list[str] = []
+
+    async def slow_edit(*args: object, **kwargs: object) -> None:
+        edit_started.set()
+        await release_edit.wait()
+
+    async def track_back_answer(*args: object, **kwargs: object) -> MagicMock:
+        if isinstance(kwargs.get("reply_markup"), ReplyKeyboardMarkup):
+            events.append("show_keyboard")
+        return MagicMock(message_id=201)
+
+    back_msg.edit_text.side_effect = slow_edit
+    back_msg.answer.side_effect = track_back_answer
+
+    cancel_msg = _make_message("/cancel", chat_id=100, message_id=202, user_id=42)
+
+    async def track_cancel_answer(*args: object, **kwargs: object) -> MagicMock:
+        if isinstance(kwargs.get("reply_markup"), ReplyKeyboardRemove):
+            events.append("remove_keyboard")
+        return MagicMock(message_id=203)
+
+    cancel_msg.answer.side_effect = track_cancel_answer
+
+    back_task = asyncio.create_task(
+        on_booking_back(
+            cb_back,
+            api_client,
+            state,
+            nav_tracker=tracker,
+            user_locks=user_locks,
+        )
+    )
+    cancel_task: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(edit_started.wait(), timeout=2.0)
+        cancel_task = asyncio.create_task(
+            cmd_cancel(
+                cancel_msg,
+                state,
+                nav_tracker=tracker,
+                user_locks=user_locks,
+            )
+        )
+        await asyncio.sleep(0)
+        release_edit.set()
+        await back_task
+        await cancel_task
+    finally:
+        release_edit.set()
+        await back_task
+        if cancel_task is not None:
+            await cancel_task
+
+    assert await state.get_state() is None
+    assert events == ["show_keyboard", "remove_keyboard"]
+
+
+async def test_inline_cancel_from_confirming_removes_reply_keyboard() -> None:
+    state = _make_state(user_id=42)
+    await state.set_state(BookingStates.confirming)
+    await state.update_data(flow_message_id=200, confirm_message_id=200)
+
+    cb_cancel, cancel_msg = _make_callback(ACTION_CANCEL, message_id=200, user_id=42)
+    await on_booking_cancel(cb_cancel, state)
+
+    assert await state.get_state() is None
+    assert isinstance(
+        cancel_msg.answer.call_args.kwargs.get("reply_markup"),
+        ReplyKeyboardRemove,
+    )
+
+
+async def test_back_to_phone_still_sends_share_prompt_when_edit_fails() -> None:
+    api_client = AsyncMock()
+    tracker = PageNavigationTracker()
+    state = _make_state(user_id=42)
+    await state.set_state(BookingStates.confirming)
+    await state.update_data(flow_message_id=200, confirm_message_id=200)
+
+    cb_back, back_msg = _make_callback(ACTION_BACK, message_id=200, user_id=42)
+    back_msg.edit_text.side_effect = TelegramBadRequest(
+        method=AnswerCallbackQuery(callback_query_id="1"),
+        message="message can't be edited",
+    )
+
+    try:
+        await on_booking_back(cb_back, api_client, state, nav_tracker=tracker)
+    except TelegramBadRequest:
+        pass
+
+    assert await state.get_state() == BookingStates.entering_phone.state
+    reply_markup = back_msg.answer.call_args.kwargs.get("reply_markup")
+    assert isinstance(reply_markup, ReplyKeyboardMarkup)
+    assert reply_markup.keyboard[0][0].request_contact is True
+
+
+async def test_confirm_success_removes_reply_keyboard_best_effort() -> None:
+    slots = _make_slots(1, doctor_id=1, start_id=10)
+    booking = Booking(
+        slot_id=10,
+        doctor_id=1,
+        service_id=2,
+        patient_id=7,
+        room_number="101",
+        start_time=slots[0].start_time,
+        end_time=slots[0].end_time,
+        status="booked",
+        doctor=Doctor(doctor_id=1, name="Doctor 1", specialty="Spec"),
+        service=Service(service_id=2, name="Service 2", duration_minutes=30, price=500),
+        patient=Patient(patient_id=7, name="Jane Doe", telephone="+905551234567"),
+    )
+    api_client = AsyncMock()
+    api_client.create_booking.return_value = booking
+
+    state = _make_state(user_id=42)
+    await state.set_state(BookingStates.confirming)
+    await state.update_data(
+        doctor_id=1,
+        service_id=2,
+        slot_id=10,
+        patient_name="Jane Doe",
+        telephone="+905551234567",
+        confirm_message_id=200,
+    )
+
+    cb, msg = _make_callback(ACTION_CONFIRM, message_id=200, user_id=42)
+    await on_booking_confirm(cb, api_client, state, in_flight_bookings=set())
+
+    assert await state.get_state() is None
+    msg.edit_text.assert_awaited_once()
+    assert isinstance(
+        msg.answer.call_args.kwargs.get("reply_markup"),
+        ReplyKeyboardRemove,
+    )
+
+
+async def test_confirm_telegram_conflict_sends_share_prompt_when_edit_fails() -> None:
+    api_client = AsyncMock()
+    api_client.create_booking.side_effect = BookingConflictError(
+        "conflict", error_code="patient_telegram_conflict"
+    )
+
+    state = _make_state(user_id=42)
+    await state.set_state(BookingStates.confirming)
+    await state.update_data(
+        doctor_id=1,
+        service_id=2,
+        slot_id=10,
+        patient_name="Jane Doe",
+        telephone="+905551234567",
+        confirm_message_id=200,
+    )
+
+    cb, msg = _make_callback(ACTION_CONFIRM, message_id=200, user_id=42)
+    msg.edit_text.side_effect = TelegramBadRequest(
+        method=AnswerCallbackQuery(callback_query_id="1"),
+        message="message can't be edited",
+    )
+
+    try:
+        await on_booking_confirm(cb, api_client, state, in_flight_bookings=set())
+    except TelegramBadRequest:
+        pass
+
+    assert await state.get_state() == BookingStates.entering_phone.state
+    reply_markup = msg.answer.call_args.kwargs.get("reply_markup")
+    assert isinstance(reply_markup, ReplyKeyboardMarkup)
+    assert reply_markup.keyboard[0][0].request_contact is True
