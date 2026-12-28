@@ -41,7 +41,7 @@ def _telegram_conflict() -> AppError:
     return AppError(
         status.HTTP_409_CONFLICT,
         ErrorCode.PATIENT_TELEGRAM_CONFLICT,
-        "Patient with this telegram_id already exists",
+        "Unable to complete booking",
     )
 
 
@@ -80,6 +80,13 @@ async def _update_patient_data(
     session: AsyncSession, patient: Patient, payload: BookingCreate
 ) -> None:
     """Store updated data of an existing patient; never overwrite contacts with None."""
+    if (
+        patient.telegram_id is not None
+        and payload.telegram_id is not None
+        and payload.telegram_id != patient.telegram_id
+    ):
+        raise _telegram_conflict()
+
     new_email = payload.email if payload.email != patient.email else None
     new_telegram = (
         payload.telegram_id if payload.telegram_id != patient.telegram_id else None
@@ -155,8 +162,9 @@ async def create_booking(
     """Book an available slot for a patient.
 
     Returns 201 for a new booking. A repeated request for an already booked slot
-    with the same telephone returns the existing booking with 200 (idempotent
-    retry); any other request for a taken slot is rejected with 409.
+    with matching telephone, service_id, and telegram_id returns the existing
+    booking with 200 (idempotent retry); any other request for a taken slot
+    (including a mismatched telegram_id) is rejected with 409 (slot_taken).
     """
     slot_stmt = select(Slot).where(Slot.slot_id == payload.slot_id).with_for_update()
     slot = (await session.execute(slot_stmt)).scalar_one_or_none()
@@ -205,6 +213,7 @@ async def create_booking(
             if booked_patient is not None and (
                 booked_patient.telephone == payload.telephone
                 and slot.service_id == payload.service_id
+                and booked_patient.telegram_id == payload.telegram_id
             ):
                 # Idempotent retry of an already completed booking.
                 response.status_code = status.HTTP_200_OK

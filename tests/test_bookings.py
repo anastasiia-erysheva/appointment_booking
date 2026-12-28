@@ -516,6 +516,55 @@ async def test_create_booking_idempotent_retry_for_past_slot(
     assert response.json()["patient_id"] == patient.patient_id
 
 
+async def test_create_booking_idempotent_retry_with_same_telegram_id_returns_200(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    doctor, service = await _create_doctor_with_service(db_session)
+    slot = await _create_slot(db_session, doctor.doctor_id)
+    body = _payload(slot.slot_id, service.service_id, telegram_id="123456")
+
+    first = await client.post("/bookings", json=body)
+    retry = await client.post("/bookings", json=body)
+
+    assert first.status_code == 201
+    assert retry.status_code == 200
+    assert retry.json() == first.json()
+    assert await _count_patients(db_session) == 1
+
+
+@pytest.mark.parametrize("retry_telegram_id", ["999999", None])
+async def test_create_booking_idempotent_retry_with_mismatched_telegram_id_is_rejected(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    retry_telegram_id: str | None,
+) -> None:
+    doctor, service = await _create_doctor_with_service(db_session)
+    slot = await _create_slot(db_session, doctor.doctor_id)
+
+    first = await client.post(
+        "/bookings",
+        json=_payload(slot.slot_id, service.service_id, telegram_id="123456"),
+    )
+    retry = await client.post(
+        "/bookings",
+        json=_payload(
+            slot.slot_id,
+            service.service_id,
+            patient_name="Other Person",
+            telegram_id=retry_telegram_id,
+        ),
+    )
+
+    assert first.status_code == 201
+    assert retry.status_code == 409
+    assert _error(retry) == {
+        "code": "slot_taken",
+        "message": "Slot is not available for booking",
+    }
+    for secret in ("Anna Ivanova", PHONE, "Consultation", first.json()["cancel_token"]):
+        assert secret not in retry.text
+
+
 # --- POST /bookings: order of checks and service duration ---
 
 
@@ -680,6 +729,59 @@ async def test_create_booking_contact_update_conflicts_with_other_patient(
     assert _error(response)["code"] == code
     await db_session.refresh(slot)
     assert slot.status == SlotStatus.FREE
+
+
+async def test_create_booking_protects_existing_patient_from_other_telegram_id(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    doctor, service = await _create_doctor_with_service(db_session)
+    slot_1 = await _create_slot(db_session, doctor.doctor_id, room_number="101")
+    slot_2 = await _create_slot(
+        db_session,
+        doctor.doctor_id,
+        start_time=datetime.now(UTC) + timedelta(days=2),
+        room_number="102",
+    )
+
+    first = await client.post(
+        "/bookings",
+        json=_payload(
+            slot_1.slot_id,
+            service.service_id,
+            patient_name="Anna Ivanova",
+            email="anna@example.com",
+            telegram_id="123456",
+        ),
+    )
+    second = await client.post(
+        "/bookings",
+        json=_payload(
+            slot_2.slot_id,
+            service.service_id,
+            patient_name="Other Person",
+            email="other@example.com",
+            telegram_id="999999",
+        ),
+    )
+
+    assert first.status_code == 201
+    assert second.status_code == 409
+    assert _error(second) == {
+        "code": "patient_telegram_conflict",
+        "message": "Unable to complete booking",
+    }
+    for pii in ("Anna Ivanova", PHONE, "anna@example.com", "123456", "Consultation"):
+        assert pii not in second.text
+
+    await db_session.refresh(slot_2)
+    assert slot_2.status == SlotStatus.FREE
+    assert slot_2.patient_id is None
+
+    patient = (await db_session.execute(select(Patient))).scalar_one()
+    await db_session.refresh(patient)
+    assert patient.name == "Anna Ivanova"
+    assert patient.email == "anna@example.com"
+    assert patient.telegram_id == "123456"
 
 
 # --- POST /bookings: input normalization ---
