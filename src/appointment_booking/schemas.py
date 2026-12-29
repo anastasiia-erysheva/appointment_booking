@@ -1,12 +1,14 @@
 import re
 from datetime import datetime
+from typing import Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from appointment_booking.models import SlotStatus
 
 NAME_PATTERN = re.compile(r"^[А-Яа-яЁёA-Za-z\s-]+$")
 PHONE_PATTERN = re.compile(r"^\+[1-9]\d{7,14}$")
+HEX_PREFIX_PATTERN = re.compile(r"^[0-9a-fA-F]{8,64}$")
 
 
 class DoctorCreate(BaseModel):
@@ -98,7 +100,41 @@ class PatientRead(BaseModel):
 
 
 class BookingCancel(BaseModel):
-    cancel_token: str = Field(min_length=1, max_length=128)
+    cancel_token: str | None = Field(default=None, min_length=1, max_length=128)
+    telegram_id: str | None = Field(default=None, min_length=1, max_length=64)
+    cancel_token_prefix: str | None = None
+
+    @field_validator("cancel_token", "telegram_id")
+    @classmethod
+    def strip_non_empty(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Value must not be empty")
+        return cleaned
+
+    @field_validator("cancel_token_prefix")
+    @classmethod
+    def validate_cancel_token_prefix(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not HEX_PREFIX_PATTERN.fullmatch(cleaned):
+            raise ValueError(
+                "cancel_token_prefix must be 8 to 64 ASCII hexadecimal characters"
+            )
+        return cleaned.lower()
+
+    @model_validator(mode="after")
+    def validate_cancel_credentials(self) -> Self:
+        has_token = self.cancel_token is not None
+        has_telegram = self.telegram_id is not None
+        if has_token == has_telegram:
+            raise ValueError("Provide exactly one of cancel_token or telegram_id")
+        if has_token and self.cancel_token_prefix is not None:
+            raise ValueError("cancel_token_prefix can only be used with telegram_id")
+        return self
 
 
 class BookingRead(BaseModel):

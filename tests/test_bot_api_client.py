@@ -9,6 +9,7 @@ from appointment_booking.bot.api_client import (
     Booking,
     BookingApiClient,
     BookingConflictError,
+    BookingForbiddenError,
     BookingRequest,
     BookingValidationError,
     Doctor,
@@ -452,3 +453,160 @@ async def test_create_booking_network_error() -> None:
                     telephone="+905551234567",
                 )
             )
+
+
+async def test_get_bookings_by_telegram_success() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/bookings/by-telegram/999888"
+        assert request.url.params["limit"] == "20"
+        assert request.url.params["offset"] == "0"
+        assert request.headers["X-Service-Token"] == "secret-svc-token"
+        return httpx.Response(status_code=200, json=[_sample_booking_response()])
+
+    transport = httpx.MockTransport(handler)
+    async with BookingApiClient(
+        base_url="http://test-api",
+        service_token="secret-svc-token",
+        transport=transport,
+    ) as api_client:
+        bookings = await api_client.get_bookings_by_telegram("999888")
+
+    assert len(bookings) == 1
+    assert bookings[0] == Booking.model_validate(_sample_booking_response())
+
+
+async def test_get_bookings_by_telegram_invalid_args() -> None:
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=[]))
+    async with BookingApiClient(
+        base_url="http://test-api",
+        transport=transport,
+    ) as api_client:
+        with pytest.raises(ValueError, match="telegram_id"):
+            await api_client.get_bookings_by_telegram("   ")
+        with pytest.raises(ValueError, match="limit"):
+            await api_client.get_bookings_by_telegram("123", limit=0)
+        with pytest.raises(ValueError, match="offset"):
+            await api_client.get_bookings_by_telegram("123", offset=-1)
+
+
+async def test_get_bookings_by_telegram_http_error() -> None:
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(status_code=500, json={"detail": "boom"})
+    )
+    async with BookingApiClient(
+        base_url="http://test-api",
+        transport=transport,
+    ) as api_client:
+        with pytest.raises(ApiClientError):
+            await api_client.get_bookings_by_telegram("999888")
+
+
+async def test_cancel_booking_success() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "PATCH"
+        assert request.url.path == "/bookings/42/cancel"
+        assert request.headers["X-Service-Token"] == "secret-svc-token"
+        assert json.loads(request.content.decode()) == {
+            "telegram_id": "999888",
+            "cancel_token_prefix": "0123456789abcdef",
+        }
+        return httpx.Response(
+            status_code=200,
+            json={
+                "slot_id": 42,
+                "doctor_id": 5,
+                "room_number": "101",
+                "start_time": "2027-01-10T09:00:00Z",
+                "end_time": "2027-01-10T09:30:00Z",
+                "status": "free",
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with BookingApiClient(
+        base_url="http://test-api",
+        service_token="secret-svc-token",
+        transport=transport,
+    ) as api_client:
+        slot = await api_client.cancel_booking(
+            42,
+            telegram_id="999888",
+            cancel_token_prefix="0123456789abcdef",
+        )
+
+    assert slot.slot_id == 42
+    assert slot.status == "free"
+
+
+async def test_cancel_booking_forbidden_403() -> None:
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(
+            status_code=403,
+            json={
+                "detail": {
+                    "code": "booking_forbidden",
+                    "message": "You can only cancel your own bookings",
+                }
+            },
+        )
+    )
+    async with BookingApiClient(
+        base_url="http://test-api",
+        transport=transport,
+    ) as api_client:
+        with pytest.raises(BookingForbiddenError) as exc_info:
+            await api_client.cancel_booking(42, telegram_id="999888")
+
+    assert exc_info.value.error_code == "booking_forbidden"
+
+
+async def test_cancel_booking_conflict_409() -> None:
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(
+            status_code=409,
+            json={
+                "detail": {
+                    "code": "slot_not_booked",
+                    "message": "Slot is not booked",
+                }
+            },
+        )
+    )
+    async with BookingApiClient(
+        base_url="http://test-api",
+        transport=transport,
+    ) as api_client:
+        with pytest.raises(BookingConflictError) as exc_info:
+            await api_client.cancel_booking(42, telegram_id="999888")
+
+    assert exc_info.value.error_code == "slot_not_booked"
+
+
+async def test_cancel_booking_validation_error_404() -> None:
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(
+            status_code=404,
+            json={"detail": {"code": "slot_not_found", "message": "Slot not found"}},
+        )
+    )
+    async with BookingApiClient(
+        base_url="http://test-api",
+        transport=transport,
+    ) as api_client:
+        with pytest.raises(BookingValidationError) as exc_info:
+            await api_client.cancel_booking(42, telegram_id="999888")
+
+    assert exc_info.value.error_code == "slot_not_found"
+
+
+async def test_cancel_booking_invalid_args() -> None:
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={}))
+    async with BookingApiClient(
+        base_url="http://test-api",
+        transport=transport,
+    ) as api_client:
+        with pytest.raises(ValueError, match="slot_id"):
+            await api_client.cancel_booking(0, telegram_id="123")
+        with pytest.raises(ValueError, match="telegram_id"):
+            await api_client.cancel_booking(1, telegram_id=" ")
