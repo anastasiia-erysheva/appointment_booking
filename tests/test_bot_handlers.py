@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,6 +25,7 @@ from appointment_booking.bot.api_client import (
     ApiClientError,
     Booking,
     BookingConflictError,
+    BookingForbiddenError,
     BookingRequest,
     BookingValidationError,
     Doctor,
@@ -36,23 +38,38 @@ from appointment_booking.bot.handlers import (
     ACTION_CANCEL,
     ACTION_CONFIRM,
     BOOKING_IN_PROGRESS_TEXT,
+    CANCEL_OUTCOME_UNKNOWN_TEXT,
     DOCTORS_PER_PAGE,
+    MY_BOOKING_BACK,
+    MY_BOOKING_CANCEL_CONFIRM_PREFIX,
+    MY_BOOKING_CANCEL_PREFIX,
+    MY_BOOKINGS_PAGE_PREFIX,
+    MY_BOOKINGS_PER_PAGE,
+    NO_BOOKINGS_TEXT,
     OUTDATED_MENU_TEXT,
     SHARE_CONTACT_BUTTON_TEXT,
     SLOTS_PAGE_PREFIX,
     SLOTS_PER_PAGE,
+    TELEGRAM_MESSAGE_LIMIT,
+    UNAVAILABLE_TEXT,
     PageNavigationTracker,
     UserLockManager,
     build_booking_router,
     build_doctors_keyboard,
     cmd_cancel,
+    cmd_my_bookings,
     cmd_start,
+    format_bookings_list,
     on_booking_back,
     on_booking_cancel,
     on_booking_confirm,
     on_contact_entered,
     on_doctor_selected,
     on_doctors_page,
+    on_my_booking_back,
+    on_my_booking_cancel_confirm,
+    on_my_booking_cancel_prompt,
+    on_my_bookings_page,
     on_name_entered,
     on_phone_entered,
     on_service_selected,
@@ -2100,3 +2117,259 @@ async def test_confirm_telegram_conflict_sends_share_prompt_when_edit_fails() ->
     reply_markup = msg.answer.call_args.kwargs.get("reply_markup")
     assert isinstance(reply_markup, ReplyKeyboardMarkup)
     assert reply_markup.keyboard[0][0].request_contact is True
+
+
+def _make_sample_booking(
+    slot_id: int = 10,
+    *,
+    cancel_token: str | None = "sample-cancel-token",
+    doctor_name: str = "Doctor 1",
+    doctor_specialty: str = "Therapist",
+    service_name: str = "Consultation",
+    room_number: str = "101",
+) -> Booking:
+    slot = _make_slots(1, doctor_id=1, start_id=slot_id)[0]
+    return Booking(
+        slot_id=slot_id,
+        doctor_id=1,
+        service_id=2,
+        patient_id=7,
+        room_number=room_number,
+        start_time=slot.start_time,
+        end_time=slot.end_time,
+        status="booked",
+        cancel_token=cancel_token,
+        doctor=Doctor(doctor_id=1, name=doctor_name, specialty=doctor_specialty),
+        service=Service(
+            service_id=2, name=service_name, duration_minutes=30, price=1000
+        ),
+        patient=Patient(patient_id=7, name="Jane Doe", telephone="+905551234567"),
+    )
+
+
+async def test_cmd_my_bookings_with_active_bookings() -> None:
+    booking = _make_sample_booking(slot_id=10, cancel_token="tok-10")
+    expected_prefix = hashlib.sha256(b"tok-10").hexdigest()[:16]
+    api_client = AsyncMock()
+    api_client.get_bookings_by_telegram.return_value = [booking]
+    message = _make_message("/my_bookings", user_id=42)
+
+    await cmd_my_bookings(message, api_client, user_locks=UserLockManager())
+
+    api_client.get_bookings_by_telegram.assert_awaited_once_with(
+        "42", limit=MY_BOOKINGS_PER_PAGE + 1, offset=0
+    )
+    message.answer.assert_awaited_once()
+    text = message.answer.call_args.args[0]
+    assert "Doctor 1" in text
+    assert "Consultation" in text
+    assert "booked" in text
+    markup = message.answer.call_args.kwargs["reply_markup"]
+    assert isinstance(markup, InlineKeyboardMarkup)
+    cb_data = markup.inline_keyboard[0][0].callback_data
+    assert cb_data == f"{MY_BOOKING_CANCEL_PREFIX}10:0:{expected_prefix}"
+    assert len(cb_data.encode()) <= 64
+    assert markup.inline_keyboard[0][0].text.startswith("Cancel #1 — ")
+
+
+async def test_cmd_my_bookings_pagination_and_back_preserves_page() -> None:
+    all_bookings = [_make_sample_booking(slot_id=idx) for idx in range(1, 8)]
+    api_client = AsyncMock()
+
+    async def fake_get_bookings(
+        telegram_id: str, *, limit: int = 20, offset: int = 0
+    ) -> list[Booking]:
+        return all_bookings[offset : offset + limit]
+
+    api_client.get_bookings_by_telegram.side_effect = fake_get_bookings
+    locks = UserLockManager()
+
+    # Page 0: has Next button
+    msg = _make_message("/my_bookings", user_id=42)
+    await cmd_my_bookings(msg, api_client, user_locks=locks)
+    page0_markup = msg.answer.call_args.kwargs["reply_markup"]
+    assert [(b.text, b.callback_data) for b in page0_markup.inline_keyboard[-1]] == [
+        ("Next", f"{MY_BOOKINGS_PAGE_PREFIX}1")
+    ]
+
+    # Page 1: has Previous button and items 6..7
+    cb_page1, page1_msg = _make_callback(f"{MY_BOOKINGS_PAGE_PREFIX}1", user_id=42)
+    await on_my_bookings_page(cb_page1, api_client, user_locks=locks)
+    page1_text = page1_msg.edit_text.call_args.args[0]
+    assert "6. Doctor 1" in page1_text
+    page1_markup = page1_msg.edit_text.call_args.kwargs["reply_markup"]
+    assert page1_markup.inline_keyboard[0][0].text.startswith("Cancel #6 — ")
+    assert [(b.text, b.callback_data) for b in page1_markup.inline_keyboard[-1]] == [
+        ("Previous", f"{MY_BOOKINGS_PAGE_PREFIX}0")
+    ]
+
+    # Prompt from page 1 -> Back button preserves page 1
+    first_cancel_cb_data = page1_markup.inline_keyboard[0][0].callback_data
+    cb_prompt, prompt_msg = _make_callback(first_cancel_cb_data, user_id=42)
+    await on_my_booking_cancel_prompt(cb_prompt, user_locks=locks)
+    prompt_markup = prompt_msg.edit_text.call_args.kwargs["reply_markup"]
+    assert prompt_markup.inline_keyboard[1][0].callback_data == f"{MY_BOOKING_BACK}:1"
+
+    cb_back, back_msg = _make_callback(f"{MY_BOOKING_BACK}:1", user_id=42)
+    await on_my_booking_back(cb_back, api_client, user_locks=locks)
+    assert "6. Doctor 1" in back_msg.edit_text.call_args.args[0]
+
+
+def test_format_bookings_list_respects_telegram_message_limit() -> None:
+    huge_bookings = [
+        _make_sample_booking(
+            slot_id=idx,
+            doctor_name="A" * 300,
+            doctor_specialty="S" * 300,
+            service_name="B" * 300,
+            room_number="R" * 100,
+        )
+        for idx in range(1, MY_BOOKINGS_PER_PAGE + 1)
+    ]
+
+    text = format_bookings_list(huge_bookings)
+
+    assert len(text) <= TELEGRAM_MESSAGE_LIMIT
+    for idx in range(1, MY_BOOKINGS_PER_PAGE + 1):
+        assert f"\n{idx}. " in text
+
+
+async def test_cmd_my_bookings_empty() -> None:
+    api_client = AsyncMock()
+    api_client.get_bookings_by_telegram.return_value = []
+    message = _make_message("/my_bookings", user_id=42)
+
+    await cmd_my_bookings(message, api_client, user_locks=UserLockManager())
+
+    api_client.get_bookings_by_telegram.assert_awaited_once_with(
+        "42", limit=MY_BOOKINGS_PER_PAGE + 1, offset=0
+    )
+    message.answer.assert_awaited_once_with(NO_BOOKINGS_TEXT)
+
+
+async def test_cmd_my_bookings_api_error() -> None:
+    api_client = AsyncMock()
+    api_client.get_bookings_by_telegram.side_effect = ApiClientError("down")
+    message = _make_message("/my_bookings", user_id=42)
+
+    await cmd_my_bookings(message, api_client, user_locks=UserLockManager())
+
+    message.answer.assert_awaited_once_with(UNAVAILABLE_TEXT)
+
+
+async def test_my_booking_cancel_prompt_and_back() -> None:
+    booking = _make_sample_booking(slot_id=10, cancel_token="tok-10")
+    expected_prefix = hashlib.sha256(b"tok-10").hexdigest()[:16]
+    api_client = AsyncMock()
+    api_client.get_bookings_by_telegram.return_value = [booking]
+    locks = UserLockManager()
+
+    cb_prompt, msg = _make_callback(
+        f"{MY_BOOKING_CANCEL_PREFIX}10:0:{expected_prefix}", user_id=42
+    )
+    await on_my_booking_cancel_prompt(cb_prompt, user_locks=locks)
+
+    cb_prompt.answer.assert_awaited_once()
+    msg.edit_text.assert_awaited_once()
+    prompt_markup = msg.edit_text.call_args.kwargs["reply_markup"]
+    confirm_cb_data = prompt_markup.inline_keyboard[0][0].callback_data
+    assert confirm_cb_data == f"{MY_BOOKING_CANCEL_CONFIRM_PREFIX}10:{expected_prefix}"
+    assert len(confirm_cb_data.encode()) <= 64
+    assert prompt_markup.inline_keyboard[1][0].callback_data == MY_BOOKING_BACK
+
+    cb_back, back_msg = _make_callback(MY_BOOKING_BACK, user_id=42)
+    await on_my_booking_back(cb_back, api_client, user_locks=locks)
+
+    api_client.get_bookings_by_telegram.assert_awaited_once_with(
+        "42", limit=MY_BOOKINGS_PER_PAGE + 1, offset=0
+    )
+    back_msg.edit_text.assert_awaited_once()
+    assert "Doctor 1" in back_msg.edit_text.call_args.args[0]
+
+
+async def test_my_booking_cancel_confirm_success() -> None:
+    api_client = AsyncMock()
+    api_client.cancel_booking.return_value = _make_slots(1, start_id=10)[0]
+    token_prefix = "0123456789abcdef"
+    cb, msg = _make_callback(
+        f"{MY_BOOKING_CANCEL_CONFIRM_PREFIX}10:{token_prefix}", user_id=42
+    )
+    # Message author is the bot (id=999), while callback sender is user 42.
+    msg.from_user = MagicMock(id=999)
+
+    await on_my_booking_cancel_confirm(cb, api_client, user_locks=UserLockManager())
+
+    cb.answer.assert_awaited_once()
+    api_client.cancel_booking.assert_awaited_once_with(
+        10, telegram_id="42", cancel_token_prefix=token_prefix
+    )
+    msg.edit_text.assert_awaited_once()
+    assert "cancelled" in msg.edit_text.call_args.args[0].lower()
+    assert msg.edit_text.call_args.kwargs["reply_markup"] is None
+
+
+async def test_my_booking_cancel_confirm_validation_error() -> None:
+    api_client = AsyncMock()
+    api_client.cancel_booking.side_effect = BookingValidationError(
+        "not found", error_code="slot_not_found"
+    )
+    cb, msg = _make_callback(f"{MY_BOOKING_CANCEL_CONFIRM_PREFIX}10", user_id=42)
+
+    await on_my_booking_cancel_confirm(cb, api_client, user_locks=UserLockManager())
+
+    msg.edit_text.assert_awaited_once()
+    assert msg.edit_text.call_args.args[0] == "This booking can no longer be cancelled."
+
+
+async def test_my_booking_cancel_confirm_forbidden() -> None:
+    api_client = AsyncMock()
+    api_client.cancel_booking.side_effect = BookingForbiddenError(
+        "forbidden", error_code="booking_forbidden"
+    )
+    cb, msg = _make_callback(f"{MY_BOOKING_CANCEL_CONFIRM_PREFIX}10", user_id=42)
+
+    await on_my_booking_cancel_confirm(cb, api_client, user_locks=UserLockManager())
+
+    msg.edit_text.assert_awaited_once()
+    assert "own bookings" in msg.edit_text.call_args.args[0].lower()
+
+
+async def test_my_booking_cancel_confirm_already_cancelled() -> None:
+    api_client = AsyncMock()
+    api_client.cancel_booking.side_effect = BookingConflictError(
+        "conflict", error_code="slot_not_booked"
+    )
+    cb, msg = _make_callback(f"{MY_BOOKING_CANCEL_CONFIRM_PREFIX}10", user_id=42)
+
+    await on_my_booking_cancel_confirm(cb, api_client, user_locks=UserLockManager())
+
+    msg.edit_text.assert_awaited_once()
+    assert "already been cancelled" in msg.edit_text.call_args.args[0].lower()
+
+
+async def test_my_booking_cancel_confirm_api_error() -> None:
+    api_client = AsyncMock()
+    api_client.cancel_booking.side_effect = ApiClientError("backend down")
+    cb, msg = _make_callback(f"{MY_BOOKING_CANCEL_CONFIRM_PREFIX}10", user_id=42)
+
+    await on_my_booking_cancel_confirm(cb, api_client, user_locks=UserLockManager())
+
+    msg.edit_text.assert_awaited_once()
+    assert msg.edit_text.call_args.args[0] == CANCEL_OUTCOME_UNKNOWN_TEXT
+    assert "/my_bookings" in msg.edit_text.call_args.args[0]
+
+
+async def test_my_booking_cancel_confirm_falls_back_to_answer_on_edit_error() -> None:
+    api_client = AsyncMock()
+    api_client.cancel_booking.return_value = _make_slots(1, start_id=10)[0]
+    cb, msg = _make_callback(f"{MY_BOOKING_CANCEL_CONFIRM_PREFIX}10", user_id=42)
+    msg.edit_text.side_effect = TelegramBadRequest(
+        method=AnswerCallbackQuery(callback_query_id="1"),
+        message="message can't be edited",
+    )
+
+    await on_my_booking_cancel_confirm(cb, api_client, user_locks=UserLockManager())
+
+    api_client.cancel_booking.assert_awaited_once_with(10, telegram_id="42")
+    msg.answer.assert_awaited_once()
+    assert "cancelled" in msg.answer.call_args.args[0].lower()

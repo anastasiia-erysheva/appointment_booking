@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import itertools
 import re
 from collections.abc import AsyncIterator
@@ -22,8 +23,10 @@ from aiogram.types import (
 
 from appointment_booking.bot.api_client import (
     ApiClientError,
+    Booking,
     BookingApiClient,
     BookingConflictError,
+    BookingForbiddenError,
     BookingRequest,
     BookingValidationError,
     Doctor,
@@ -35,6 +38,9 @@ from appointment_booking.bot.states import BookingStates
 
 DOCTORS_PER_PAGE = 10
 SLOTS_PER_PAGE = 10
+MY_BOOKINGS_PER_PAGE = 5
+TELEGRAM_MESSAGE_LIMIT = 4096
+CANCEL_TOKEN_PREFIX_LEN = 16
 
 DOCTORS_PAGE_PREFIX = "doctors_page:"
 DOCTOR_PREFIX = "doctor:"
@@ -45,6 +51,17 @@ SLOTS_PAGE_PREFIX = "slots_page:"
 ACTION_BACK = "booking:back"
 ACTION_CANCEL = "booking:cancel"
 ACTION_CONFIRM = "booking:confirm"
+
+MY_BOOKING_CANCEL_PREFIX = "my_booking_cancel:"
+MY_BOOKING_CANCEL_CONFIRM_PREFIX = "my_booking_cancel_confirm:"
+MY_BOOKING_BACK = "my_booking:back"
+MY_BOOKINGS_PAGE_PREFIX = "my_bookings_page:"
+
+NO_BOOKINGS_TEXT = "You have no upcoming bookings. Send /start to book an appointment."
+CANCEL_OUTCOME_UNKNOWN_TEXT = (
+    "We could not confirm whether your booking was cancelled. "
+    "Please send /my_bookings to check your current bookings."
+)
 
 NAME_PATTERN = re.compile(r"^[А-Яа-яЁёA-Za-z\s-]+$")
 PHONE_PATTERN = re.compile(r"^\+[1-9]\d{7,14}$")
@@ -136,6 +153,139 @@ def format_slot_label(slot: Slot, tz: ZoneInfo | None = None) -> str:
     start_local = slot.start_time.astimezone(target_tz)
     end_local = slot.end_time.astimezone(target_tz)
     return f"{start_local:%b %d, %H:%M}-{end_local:%H:%M}"
+
+
+def _booking_token_prefix(cancel_token: str | None) -> str | None:
+    if not cancel_token:
+        return None
+    return hashlib.sha256(cancel_token.encode()).hexdigest()[:CANCEL_TOKEN_PREFIX_LEN]
+
+
+def format_booking_time(booking: Booking, tz: ZoneInfo | None = None) -> str:
+    target_tz = tz or bot_settings.clinic_tz
+    start_local = booking.start_time.astimezone(target_tz)
+    end_local = booking.end_time.astimezone(target_tz)
+    return f"{start_local:%b %d, %H:%M}-{end_local:%H:%M}"
+
+
+def _truncate_field(value: str, max_len: int) -> str:
+    if len(value) <= max_len:
+        return value
+    return value[: max_len - 3].rstrip() + "..."
+
+
+def format_bookings_list(
+    bookings: list[Booking],
+    *,
+    page: int = 0,
+    tz: ZoneInfo | None = None,
+) -> str:
+    start_idx = max(0, page) * MY_BOOKINGS_PER_PAGE + 1
+    header = "Your upcoming bookings:"
+    parts = [header]
+    current_len = len(header)
+
+    for idx, booking in enumerate(bookings, start=start_idx):
+        time_label = format_booking_time(booking, tz)
+        doctor_name = _truncate_field(booking.doctor.name, 80)
+        doctor_specialty = _truncate_field(booking.doctor.specialty, 60)
+        service_name = _truncate_field(booking.service.name, 80)
+        room_number = _truncate_field(booking.room_number, 20)
+        entry = (
+            f"\n{idx}. {doctor_name} ({doctor_specialty})\n"
+            f"   Service: {service_name}\n"
+            f"   Time: {time_label}\n"
+            f"   Room: {room_number} | Status: {booking.status}"
+        )
+        added_len = 1 + len(entry)  # "\n" + entry
+        if current_len + added_len > TELEGRAM_MESSAGE_LIMIT:
+            remaining = TELEGRAM_MESSAGE_LIMIT - current_len - 4  # "\n" + "..."
+            if remaining > 0:
+                parts.append(entry[:remaining].rstrip() + "...")
+            break
+        parts.append(entry)
+        current_len += added_len
+
+    return "\n".join(parts)[:TELEGRAM_MESSAGE_LIMIT]
+
+
+def build_my_bookings_keyboard(
+    bookings: list[Booking],
+    *,
+    page: int = 0,
+    has_next: bool = False,
+    tz: ZoneInfo | None = None,
+) -> InlineKeyboardMarkup:
+    current_page = max(0, page)
+    start_idx = current_page * MY_BOOKINGS_PER_PAGE + 1
+    buttons: list[list[InlineKeyboardButton]] = []
+    for idx, booking in enumerate(bookings[:MY_BOOKINGS_PER_PAGE], start=start_idx):
+        token_prefix = _booking_token_prefix(booking.cancel_token)
+        if token_prefix is not None:
+            cb_data = (
+                f"{MY_BOOKING_CANCEL_PREFIX}"
+                f"{booking.slot_id}:{current_page}:{token_prefix}"
+            )
+        else:
+            cb_data = f"{MY_BOOKING_CANCEL_PREFIX}{booking.slot_id}:{current_page}"
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    text=f"Cancel #{idx} — {format_booking_time(booking, tz)}",
+                    callback_data=cb_data,
+                )
+            ]
+        )
+
+    nav_row: list[InlineKeyboardButton] = []
+    if current_page > 0:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="Previous",
+                callback_data=f"{MY_BOOKINGS_PAGE_PREFIX}{current_page - 1}",
+            )
+        )
+    if has_next:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="Next",
+                callback_data=f"{MY_BOOKINGS_PAGE_PREFIX}{current_page + 1}",
+            )
+        )
+    if nav_row:
+        buttons.append(nav_row)
+
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def build_cancel_confirm_keyboard(
+    slot_id: int,
+    *,
+    page: int = 0,
+    token_prefix: str | None = None,
+) -> InlineKeyboardMarkup:
+    confirm_data = (
+        f"{MY_BOOKING_CANCEL_CONFIRM_PREFIX}{slot_id}:{token_prefix}"
+        if token_prefix is not None
+        else f"{MY_BOOKING_CANCEL_CONFIRM_PREFIX}{slot_id}"
+    )
+    back_data = f"{MY_BOOKING_BACK}:{page}" if page > 0 else MY_BOOKING_BACK
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Confirm cancellation",
+                    callback_data=confirm_data,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Back",
+                    callback_data=back_data,
+                )
+            ],
+        ]
+    )
 
 
 def _extract_message_id(sent: object) -> int | None:
@@ -1614,6 +1764,321 @@ async def on_booking_back(
         nav_tracker.release(message_key, request_token)
 
 
+async def _fetch_my_bookings_page(
+    api_client: BookingApiClient,
+    telegram_id: str,
+    *,
+    page: int = 0,
+) -> tuple[list[Booking], int, bool]:
+    current_page = max(0, page)
+    items = await api_client.get_bookings_by_telegram(
+        telegram_id,
+        limit=MY_BOOKINGS_PER_PAGE + 1,
+        offset=current_page * MY_BOOKINGS_PER_PAGE,
+    )
+    if not items and current_page > 0:
+        current_page = 0
+        items = await api_client.get_bookings_by_telegram(
+            telegram_id,
+            limit=MY_BOOKINGS_PER_PAGE + 1,
+            offset=0,
+        )
+    has_next = len(items) > MY_BOOKINGS_PER_PAGE
+    return items[:MY_BOOKINGS_PER_PAGE], current_page, has_next
+
+
+def _parse_cancel_prompt_data(
+    raw_data: str,
+) -> tuple[int, int, str | None] | None:
+    payload = raw_data.removeprefix(MY_BOOKING_CANCEL_PREFIX)
+    parts = payload.split(":")
+    if len(parts) not in (1, 2, 3):
+        return None
+    try:
+        slot_id = int(parts[0])
+        page = max(0, int(parts[1])) if len(parts) >= 2 else 0
+    except ValueError:
+        return None
+    if slot_id < 1:
+        return None
+    token_prefix = parts[2] if len(parts) == 3 and parts[2] else None
+    return slot_id, page, token_prefix
+
+
+def _parse_cancel_confirm_data(raw_data: str) -> tuple[int, str | None] | None:
+    payload = raw_data.removeprefix(MY_BOOKING_CANCEL_CONFIRM_PREFIX)
+    parts = payload.split(":")
+    if len(parts) not in (1, 2):
+        return None
+    try:
+        slot_id = int(parts[0])
+    except ValueError:
+        return None
+    if slot_id < 1:
+        return None
+    token_prefix = parts[1] if len(parts) == 2 and parts[1] else None
+    return slot_id, token_prefix
+
+
+def _parse_my_bookings_back_page(raw_data: str) -> int:
+    if raw_data == MY_BOOKING_BACK:
+        return 0
+    raw_page = raw_data.removeprefix(f"{MY_BOOKING_BACK}:")
+    try:
+        return max(0, int(raw_page))
+    except ValueError:
+        return 0
+
+
+async def cmd_my_bookings(
+    message: Message,
+    api_client: BookingApiClient,
+    *,
+    in_flight_bookings: set[int] | None = None,
+    user_locks: UserLockManager | None = None,
+) -> None:
+    user_key = _get_message_user_key(message)
+
+    async def _run_my_bookings() -> None:
+        if in_flight_bookings is not None and user_key in in_flight_bookings:
+            await message.answer(BOOKING_IN_PROGRESS_TEXT)
+            return
+
+        try:
+            bookings, page, has_next = await _fetch_my_bookings_page(
+                api_client, str(user_key), page=0
+            )
+        except ApiClientError:
+            await message.answer(UNAVAILABLE_TEXT)
+            return
+
+        if not bookings:
+            await message.answer(NO_BOOKINGS_TEXT)
+            return
+
+        await message.answer(
+            format_bookings_list(bookings, page=page),
+            reply_markup=build_my_bookings_keyboard(
+                bookings, page=page, has_next=has_next
+            ),
+        )
+
+    if user_locks is not None:
+        async with user_locks.lock(user_key):
+            await _run_my_bookings()
+    else:
+        await _run_my_bookings()
+
+
+async def on_my_bookings_page(
+    callback: CallbackQuery,
+    api_client: BookingApiClient,
+    *,
+    in_flight_bookings: set[int] | None = None,
+    user_locks: UserLockManager | None = None,
+) -> None:
+    raw_page = (callback.data or "").removeprefix(MY_BOOKINGS_PAGE_PREFIX)
+    try:
+        requested_page = max(0, int(raw_page))
+    except ValueError:
+        await callback.answer()
+        return
+
+    if not isinstance(callback.message, Message):
+        await callback.answer()
+        return
+
+    user_key = _get_callback_user_key(callback, callback.message)
+
+    async def _run_page() -> None:
+        if in_flight_bookings is not None and user_key in in_flight_bookings:
+            await callback.answer(BOOKING_IN_PROGRESS_TEXT)
+            return
+
+        await callback.answer()
+        try:
+            bookings, page, has_next = await _fetch_my_bookings_page(
+                api_client, str(user_key), page=requested_page
+            )
+        except ApiClientError:
+            try:
+                await _safe_edit_text(callback.message, UNAVAILABLE_TEXT)
+            except TelegramAPIError:
+                pass
+            return
+
+        try:
+            if not bookings:
+                await _safe_edit_text(callback.message, NO_BOOKINGS_TEXT)
+            else:
+                await _safe_edit_text(
+                    callback.message,
+                    format_bookings_list(bookings, page=page),
+                    reply_markup=build_my_bookings_keyboard(
+                        bookings, page=page, has_next=has_next
+                    ),
+                )
+        except TelegramAPIError:
+            pass
+
+    if user_locks is not None:
+        async with user_locks.lock(user_key):
+            await _run_page()
+    else:
+        await _run_page()
+
+
+async def on_my_booking_cancel_prompt(
+    callback: CallbackQuery,
+    *,
+    in_flight_bookings: set[int] | None = None,
+    user_locks: UserLockManager | None = None,
+) -> None:
+    parsed = _parse_cancel_prompt_data(callback.data or "")
+    if parsed is None or not isinstance(callback.message, Message):
+        await callback.answer()
+        return
+
+    slot_id, page, token_prefix = parsed
+    user_key = _get_callback_user_key(callback, callback.message)
+
+    async def _run_prompt() -> None:
+        if in_flight_bookings is not None and user_key in in_flight_bookings:
+            await callback.answer(BOOKING_IN_PROGRESS_TEXT)
+            return
+
+        await callback.answer()
+        try:
+            await _safe_edit_text(
+                callback.message,
+                f"Are you sure you want to cancel this booking (slot #{slot_id})?",
+                reply_markup=build_cancel_confirm_keyboard(
+                    slot_id,
+                    page=page,
+                    token_prefix=token_prefix,
+                ),
+            )
+        except TelegramAPIError:
+            pass
+
+    if user_locks is not None:
+        async with user_locks.lock(user_key):
+            await _run_prompt()
+    else:
+        await _run_prompt()
+
+
+async def on_my_booking_back(
+    callback: CallbackQuery,
+    api_client: BookingApiClient,
+    *,
+    in_flight_bookings: set[int] | None = None,
+    user_locks: UserLockManager | None = None,
+) -> None:
+    if not isinstance(callback.message, Message):
+        await callback.answer()
+        return
+
+    requested_page = _parse_my_bookings_back_page(callback.data or "")
+    user_key = _get_callback_user_key(callback, callback.message)
+
+    async def _run_back() -> None:
+        if in_flight_bookings is not None and user_key in in_flight_bookings:
+            await callback.answer(BOOKING_IN_PROGRESS_TEXT)
+            return
+
+        await callback.answer()
+        try:
+            bookings, page, has_next = await _fetch_my_bookings_page(
+                api_client, str(user_key), page=requested_page
+            )
+        except ApiClientError:
+            try:
+                await _safe_edit_text(callback.message, UNAVAILABLE_TEXT)
+            except TelegramAPIError:
+                pass
+            return
+
+        try:
+            if not bookings:
+                await _safe_edit_text(callback.message, NO_BOOKINGS_TEXT)
+            else:
+                await _safe_edit_text(
+                    callback.message,
+                    format_bookings_list(bookings, page=page),
+                    reply_markup=build_my_bookings_keyboard(
+                        bookings, page=page, has_next=has_next
+                    ),
+                )
+        except TelegramAPIError:
+            pass
+
+    if user_locks is not None:
+        async with user_locks.lock(user_key):
+            await _run_back()
+    else:
+        await _run_back()
+
+
+async def on_my_booking_cancel_confirm(
+    callback: CallbackQuery,
+    api_client: BookingApiClient,
+    *,
+    in_flight_bookings: set[int] | None = None,
+    user_locks: UserLockManager | None = None,
+) -> None:
+    parsed = _parse_cancel_confirm_data(callback.data or "")
+    if parsed is None or not isinstance(callback.message, Message):
+        await callback.answer()
+        return
+
+    slot_id, token_prefix = parsed
+    user_key = _get_callback_user_key(callback, callback.message)
+
+    async def _run_confirm_cancel() -> None:
+        if in_flight_bookings is not None and user_key in in_flight_bookings:
+            await callback.answer(BOOKING_IN_PROGRESS_TEXT)
+            return
+
+        await callback.answer()
+        try:
+            if token_prefix is not None:
+                await api_client.cancel_booking(
+                    slot_id,
+                    telegram_id=str(user_key),
+                    cancel_token_prefix=token_prefix,
+                )
+            else:
+                await api_client.cancel_booking(slot_id, telegram_id=str(user_key))
+        except BookingForbiddenError:
+            result_text = "You can only cancel your own bookings."
+        except BookingConflictError:
+            result_text = "This booking has already been cancelled."
+        except BookingValidationError:
+            result_text = "This booking can no longer be cancelled."
+        except ApiClientError:
+            result_text = CANCEL_OUTCOME_UNKNOWN_TEXT
+        else:
+            result_text = (
+                "Your booking has been cancelled. "
+                "Send /my_bookings to view remaining bookings or /start to book again."
+            )
+
+        try:
+            await _safe_edit_text(callback.message, result_text, reply_markup=None)
+        except TelegramAPIError:
+            try:
+                await callback.message.answer(result_text)
+            except TelegramAPIError:
+                pass
+
+    if user_locks is not None:
+        async with user_locks.lock(user_key):
+            await _run_confirm_cancel()
+    else:
+        await _run_confirm_cancel()
+
+
 def build_booking_router() -> Router:
     router = Router(name="booking")
     router.message.filter(F.chat.type == "private")
@@ -1640,6 +2105,14 @@ def build_booking_router() -> Router:
             user_locks=user_locks,
         ),
         Command("cancel"),
+    )
+    router.message.register(
+        partial(
+            cmd_my_bookings,
+            in_flight_bookings=in_flight_bookings,
+            user_locks=user_locks,
+        ),
+        Command("my_bookings"),
     )
     router.message.register(
         partial(on_name_entered, user_locks=user_locks),
@@ -1720,5 +2193,37 @@ def build_booking_router() -> Router:
             user_locks=user_locks,
         ),
         F.data == ACTION_CANCEL,
+    )
+    router.callback_query.register(
+        partial(
+            on_my_bookings_page,
+            in_flight_bookings=in_flight_bookings,
+            user_locks=user_locks,
+        ),
+        F.data.startswith(MY_BOOKINGS_PAGE_PREFIX),
+    )
+    router.callback_query.register(
+        partial(
+            on_my_booking_cancel_prompt,
+            in_flight_bookings=in_flight_bookings,
+            user_locks=user_locks,
+        ),
+        F.data.startswith(MY_BOOKING_CANCEL_PREFIX),
+    )
+    router.callback_query.register(
+        partial(
+            on_my_booking_cancel_confirm,
+            in_flight_bookings=in_flight_bookings,
+            user_locks=user_locks,
+        ),
+        F.data.startswith(MY_BOOKING_CANCEL_CONFIRM_PREFIX),
+    )
+    router.callback_query.register(
+        partial(
+            on_my_booking_back,
+            in_flight_bookings=in_flight_bookings,
+            user_locks=user_locks,
+        ),
+        (F.data == MY_BOOKING_BACK) | F.data.startswith(f"{MY_BOOKING_BACK}:"),
     )
     return router

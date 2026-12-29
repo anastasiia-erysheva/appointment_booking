@@ -14,6 +14,7 @@ class ErrorCode(str, Enum):
     SLOT_TAKEN = "slot_taken"
     SLOT_NOT_BOOKED = "slot_not_booked"
     SLOT_IN_PAST = "slot_in_past"
+    BOOKING_FORBIDDEN = "booking_forbidden"
     SERVICE_NOT_FOUND = "service_not_found"
     SERVICE_NOT_PROVIDED = "service_not_provided"
     SERVICE_TOO_LONG = "service_too_long"
@@ -21,6 +22,7 @@ class ErrorCode(str, Enum):
     PATIENT_TELEGRAM_CONFLICT = "patient_telegram_conflict"
 
     # Fallbacks for plain HTTPException
+    UNAUTHORIZED = "unauthorized"
     NOT_FOUND = "not_found"
     CONFLICT = "conflict"
     BAD_REQUEST = "bad_request"
@@ -38,6 +40,8 @@ class AppError(HTTPException):
 
 
 def _fallback_code(status_code: int) -> ErrorCode:
+    if status_code == status.HTTP_401_UNAUTHORIZED:
+        return ErrorCode.UNAUTHORIZED
     if status_code == status.HTTP_404_NOT_FOUND:
         return ErrorCode.NOT_FOUND
     if status_code == status.HTTP_409_CONFLICT:

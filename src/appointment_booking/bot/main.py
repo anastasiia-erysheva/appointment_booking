@@ -28,7 +28,10 @@ async def run_bot() -> None:
     dp = Dispatcher()
     dp.include_router(build_booking_router())
 
-    async with BookingApiClient(base_url=bot_settings.API_BASE_URL) as api_client:
+    async with BookingApiClient(
+        base_url=bot_settings.API_BASE_URL,
+        service_token=bot_settings.BOT_SERVICE_TOKEN,
+    ) as api_client:
         dp["api_client"] = api_client
         try:
             await dp.start_polling(bot)

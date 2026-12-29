@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     ADMIN_PASSWORD: str
     ADMIN_SECRET_KEY: str
 
+    BOT_SERVICE_TOKEN: str = ""
+
     CLINIC_TIMEZONE: str = "Europe/Moscow"
 
     @property

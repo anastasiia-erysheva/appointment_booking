@@ -65,6 +65,7 @@ class Booking(BaseModel):
 _DOCTORS_ADAPTER = TypeAdapter(list[Doctor])
 _SERVICES_ADAPTER = TypeAdapter(list[Service])
 _SLOTS_ADAPTER = TypeAdapter(list[Slot])
+_BOOKINGS_ADAPTER = TypeAdapter(list[Booking])
 
 
 class ApiClientError(Exception):
@@ -73,6 +74,14 @@ class ApiClientError(Exception):
 
 class BookingConflictError(ApiClientError):
     """Raised when a booking request conflicts with current state (HTTP 409)."""
+
+    def __init__(self, message: str, *, error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
+class BookingForbiddenError(ApiClientError):
+    """Raised when a user is not allowed to act on a booking (HTTP 403)."""
 
     def __init__(self, message: str, *, error_code: str | None = None) -> None:
         super().__init__(message)
@@ -107,14 +116,21 @@ class BookingApiClient:
         self,
         base_url: str,
         *,
+        service_token: str | None = None,
         timeout: float = 10.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        self._service_token = (service_token or "").strip() or None
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             timeout=timeout,
             transport=transport,
         )
+
+    def _service_headers(self) -> dict[str, str]:
+        if self._service_token is None:
+            return {}
+        return {"X-Service-Token": self._service_token}
 
     async def __aenter__(self) -> Self:
         return self
@@ -297,6 +313,123 @@ class BookingApiClient:
             raise ApiClientError("Unable to reach the backend service.") from exc
         except (ValueError, ValidationError) as exc:
             logger.warning("Invalid response payload from POST /bookings: %s", exc)
+            raise ApiClientError(
+                "Received an unexpected response from the backend."
+            ) from exc
+
+    async def get_bookings_by_telegram(
+        self,
+        telegram_id: str,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> list[Booking]:
+        cleaned_telegram_id = telegram_id.strip()
+        if not cleaned_telegram_id:
+            raise ValueError("telegram_id must not be empty")
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        if offset < 0:
+            raise ValueError("offset must be non-negative")
+
+        try:
+            response = await self._client.get(
+                f"/bookings/by-telegram/{cleaned_telegram_id}",
+                params={"limit": limit, "offset": offset},
+                headers=self._service_headers(),
+            )
+            response.raise_for_status()
+            return _BOOKINGS_ADAPTER.validate_python(response.json())
+        except httpx.HTTPStatusError as exc:
+            logger.warning(
+                "Backend returned HTTP %s for GET /bookings/by-telegram/%s",
+                exc.response.status_code,
+                cleaned_telegram_id,
+            )
+            raise ApiClientError("Backend service returned an error.") from exc
+        except httpx.RequestError as exc:
+            logger.warning(
+                "Network error while calling GET /bookings/by-telegram/%s: %s",
+                cleaned_telegram_id,
+                exc,
+            )
+            raise ApiClientError("Unable to reach the backend service.") from exc
+        except (ValueError, ValidationError) as exc:
+            logger.warning(
+                "Invalid response payload from GET /bookings/by-telegram/%s: %s",
+                cleaned_telegram_id,
+                exc,
+            )
+            raise ApiClientError(
+                "Received an unexpected response from the backend."
+            ) from exc
+
+    async def cancel_booking(
+        self,
+        slot_id: int,
+        *,
+        telegram_id: str,
+        cancel_token_prefix: str | None = None,
+    ) -> Slot:
+        if slot_id < 1:
+            raise ValueError("slot_id must be at least 1")
+        cleaned_telegram_id = telegram_id.strip()
+        if not cleaned_telegram_id:
+            raise ValueError("telegram_id must not be empty")
+
+        payload: dict[str, str] = {"telegram_id": cleaned_telegram_id}
+        if cancel_token_prefix is not None:
+            cleaned_prefix = cancel_token_prefix.strip()
+            if not cleaned_prefix:
+                raise ValueError("cancel_token_prefix must not be empty")
+            payload["cancel_token_prefix"] = cleaned_prefix
+
+        try:
+            response = await self._client.patch(
+                f"/bookings/{slot_id}/cancel",
+                json=payload,
+                headers=self._service_headers(),
+            )
+            response.raise_for_status()
+            return Slot.model_validate(response.json())
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            error_code = _extract_error_code(exc.response)
+            logger.warning(
+                "Backend returned HTTP %s (code=%s) for PATCH /bookings/%s/cancel",
+                status_code,
+                error_code,
+                slot_id,
+            )
+            if status_code == 403:
+                raise BookingForbiddenError(
+                    "You can only cancel your own bookings.",
+                    error_code=error_code,
+                ) from exc
+            if status_code == 409:
+                raise BookingConflictError(
+                    "Booking conflict occurred.",
+                    error_code=error_code,
+                ) from exc
+            if status_code in (404, 422):
+                raise BookingValidationError(
+                    "Booking cancellation could not be processed.",
+                    error_code=error_code,
+                ) from exc
+            raise ApiClientError("Backend service returned an error.") from exc
+        except httpx.RequestError as exc:
+            logger.warning(
+                "Network error while calling PATCH /bookings/%s/cancel: %s",
+                slot_id,
+                exc,
+            )
+            raise ApiClientError("Unable to reach the backend service.") from exc
+        except (ValueError, ValidationError) as exc:
+            logger.warning(
+                "Invalid response payload from PATCH /bookings/%s/cancel: %s",
+                slot_id,
+                exc,
+            )
             raise ApiClientError(
                 "Received an unexpected response from the backend."
             ) from exc

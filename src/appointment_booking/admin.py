@@ -235,13 +235,22 @@ class SlotAdmin(ModelView, model=Slot):
                 raise ValidationError(
                     "Cannot set status to UNAVAILABLE when a patient is assigned."
                 )
+            prev_status = None if is_created else model.status
+            prev_patient_id = None if is_created else model.patient_id
+            new_patient_id = getattr(patient, "patient_id", None)
+            if (
+                not model.cancel_token
+                or prev_status != SlotStatus.BOOKED
+                or new_patient_id != prev_patient_id
+            ):
+                model.cancel_token = secrets.token_urlsafe(32)
             data["status"] = SlotStatus.BOOKED.name
             model.status = SlotStatus.BOOKED
         else:
+            prev_has_patient = not is_created and bool(
+                model.patient_id or model.patient
+            )
             if status == SlotStatus.BOOKED:
-                prev_has_patient = not is_created and bool(
-                    model.patient_id or model.patient
-                )
                 if prev_has_patient:
                     status = SlotStatus.FREE
                 else:
@@ -252,6 +261,8 @@ class SlotAdmin(ModelView, model=Slot):
             model.status = status
             data["service"] = None
             model.service_id = None
+            if prev_has_patient:
+                model.cancel_token = None
 
     _OVERLAP_ERROR_MESSAGES: dict[str, str] = {
         "excl_slot_doctor_overlap": "Doctor already has a slot during this time.",

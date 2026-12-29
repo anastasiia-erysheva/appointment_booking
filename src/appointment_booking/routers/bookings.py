@@ -1,13 +1,15 @@
+import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path, Response, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, Header, Path, Query, Response, status
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from appointment_booking.config import settings
 from appointment_booking.database import get_session
 from appointment_booking.errors import AppError, ErrorCode
 from appointment_booking.models import (
@@ -27,6 +29,40 @@ from appointment_booking.schemas import (
 router = APIRouter(prefix="/bookings", tags=["bookings"])
 
 SlotIdPath = Annotated[int, Path(..., ge=1, le=2_147_483_647)]
+TelegramIdPath = Annotated[str, Path(..., min_length=1, max_length=64)]
+ServiceTokenHeader = Annotated[str | None, Header(alias="X-Service-Token")]
+
+
+def _verify_service_token(service_token: str | None) -> None:
+    expected = settings.BOT_SERVICE_TOKEN.strip()
+    provided = (service_token or "").strip()
+    if (
+        not expected
+        or not provided
+        or not expected.isascii()
+        or not provided.isascii()
+        or not secrets.compare_digest(
+            provided.encode("utf-8"), expected.encode("utf-8")
+        )
+    ):
+        raise AppError(
+            status.HTTP_401_UNAUTHORIZED,
+            ErrorCode.UNAUTHORIZED,
+            "Invalid or missing service token",
+        )
+
+
+def _matches_cancel_token_prefix(
+    cancel_token: str | None,
+    prefix: str,
+) -> bool:
+    if not cancel_token or not prefix.isascii():
+        return False
+    digest = hashlib.sha256(cancel_token.encode()).hexdigest()
+    return secrets.compare_digest(
+        digest[: len(prefix)].encode("ascii"),
+        prefix.lower().encode("ascii"),
+    )
 
 
 def _email_conflict() -> AppError:
@@ -262,6 +298,69 @@ async def create_booking(
     return await _load_booking(session, slot.slot_id)
 
 
+@router.get(
+    "/by-telegram/{telegram_id}",
+    response_model=list[BookingRead],
+    status_code=status.HTTP_200_OK,
+    operation_id="listBookingsByTelegram",
+)
+async def list_bookings_by_telegram(
+    telegram_id: TelegramIdPath,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    x_service_token: ServiceTokenHeader = None,
+    session: AsyncSession = Depends(get_session),
+) -> list[Slot]:
+    """Return active upcoming bookings for a patient identified by telegram_id."""
+    _verify_service_token(x_service_token)
+    cleaned_telegram_id = telegram_id.strip()
+    if not cleaned_telegram_id:
+        raise AppError(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            ErrorCode.BAD_REQUEST,
+            "telegram_id must not be empty",
+        )
+
+    stmt = (
+        select(Slot)
+        .join(Patient, Slot.patient_id == Patient.patient_id)
+        .where(
+            Patient.telegram_id == cleaned_telegram_id,
+            Slot.status == SlotStatus.BOOKED,
+            Slot.start_time >= datetime.now(UTC),
+        )
+        .options(
+            selectinload(Slot.doctor),
+            selectinload(Slot.service),
+            selectinload(Slot.patient),
+        )
+        .order_by(Slot.start_time.asc(), Slot.slot_id.asc())
+        .offset(offset)
+        .limit(limit)
+    )
+    result = await session.execute(stmt)
+    slots = list(result.scalars().all())
+    missing_slots = [slot for slot in slots if slot.cancel_token is None]
+    if missing_slots:
+        for slot in missing_slots:
+            candidate = secrets.token_urlsafe(32)
+            await session.execute(
+                update(Slot)
+                .where(Slot.slot_id == slot.slot_id, Slot.cancel_token.is_(None))
+                .values(cancel_token=candidate)
+            )
+        await session.commit()
+        refreshed = await session.execute(
+            select(Slot.slot_id, Slot.cancel_token).where(
+                Slot.slot_id.in_([slot.slot_id for slot in missing_slots])
+            )
+        )
+        token_by_slot_id = dict(refreshed.all())
+        for slot in missing_slots:
+            slot.cancel_token = token_by_slot_id.get(slot.slot_id)
+    return slots
+
+
 @router.patch(
     "/{slot_id}/cancel",
     response_model=SlotRead,
@@ -271,33 +370,72 @@ async def create_booking(
 async def cancel_booking(
     slot_id: SlotIdPath,
     payload: BookingCancel,
+    x_service_token: ServiceTokenHeader = None,
     session: AsyncSession = Depends(get_session),
 ) -> Slot:
     """Cancel an existing booking and release the slot back to FREE."""
+    if payload.telegram_id is not None:
+        _verify_service_token(x_service_token)
+
     slot_stmt = select(Slot).where(Slot.slot_id == slot_id).with_for_update()
     slot = (await session.execute(slot_stmt)).scalar_one_or_none()
 
-    if (
-        slot is None
-        or slot.cancel_token is None
-        or not secrets.compare_digest(slot.cancel_token, payload.cancel_token)
-    ):
-        raise AppError(
-            status.HTTP_404_NOT_FOUND,
-            ErrorCode.SLOT_NOT_FOUND,
-            "Slot not found",
-        )
+    if payload.cancel_token is not None:
+        if (
+            slot is None
+            or slot.cancel_token is None
+            or not secrets.compare_digest(
+                slot.cancel_token.encode("utf-8"),
+                payload.cancel_token.encode("utf-8"),
+            )
+        ):
+            raise AppError(
+                status.HTTP_404_NOT_FOUND,
+                ErrorCode.SLOT_NOT_FOUND,
+                "Slot not found",
+            )
 
-    if slot.status == SlotStatus.FREE and slot.patient_id is None:
-        # Idempotent retry: the booking with this cancel_token was already cancelled.
-        return slot
+        if slot.status == SlotStatus.FREE and slot.patient_id is None:
+            # Idempotent retry: the booking with this cancel_token was already cancelled.
+            return slot
 
-    if slot.status != SlotStatus.BOOKED:
-        raise AppError(
-            status.HTTP_409_CONFLICT,
-            ErrorCode.SLOT_NOT_BOOKED,
-            "Slot is not booked",
-        )
+        if slot.status != SlotStatus.BOOKED:
+            raise AppError(
+                status.HTTP_409_CONFLICT,
+                ErrorCode.SLOT_NOT_BOOKED,
+                "Slot is not booked",
+            )
+    else:
+        if slot is None:
+            raise AppError(
+                status.HTTP_404_NOT_FOUND,
+                ErrorCode.SLOT_NOT_FOUND,
+                "Slot not found",
+            )
+
+        if slot.status != SlotStatus.BOOKED or slot.patient_id is None:
+            raise AppError(
+                status.HTTP_409_CONFLICT,
+                ErrorCode.SLOT_NOT_BOOKED,
+                "Slot is not booked",
+            )
+
+        patient = await session.get(Patient, slot.patient_id)
+        if patient is None or patient.telegram_id != payload.telegram_id:
+            raise AppError(
+                status.HTTP_403_FORBIDDEN,
+                ErrorCode.BOOKING_FORBIDDEN,
+                "You can only cancel your own bookings",
+            )
+
+        if payload.cancel_token_prefix is None or not _matches_cancel_token_prefix(
+            slot.cancel_token, payload.cancel_token_prefix
+        ):
+            raise AppError(
+                status.HTTP_409_CONFLICT,
+                ErrorCode.SLOT_NOT_BOOKED,
+                "This booking is no longer active",
+            )
 
     if slot.start_time < datetime.now(UTC):
         raise AppError(
@@ -310,6 +448,8 @@ async def cancel_booking(
         slot.status = SlotStatus.FREE
         slot.patient_id = None
         slot.service_id = None
+        if payload.telegram_id is not None:
+            slot.cancel_token = None
         await session.commit()
     except SQLAlchemyError as exc:
         await session.rollback()
@@ -319,5 +459,4 @@ async def cancel_booking(
             "Failed to cancel booking",
         ) from exc
 
-    await session.refresh(slot)
     return slot

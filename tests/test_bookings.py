@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -7,6 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from appointment_booking.config import settings
 from appointment_booking.models import (
     Doctor,
     DoctorService,
@@ -1221,3 +1223,464 @@ async def test_cancel_booking_commit_error_returns_500_and_rolls_back(
     assert slot.status == SlotStatus.BOOKED
     assert slot.patient_id is not None
     assert slot.service_id == service.service_id
+
+
+# --- GET /bookings/by-telegram/{telegram_id} ---
+
+SERVICE_TOKEN = "test-bot-service-token"
+SERVICE_HEADERS = {"X-Service-Token": SERVICE_TOKEN}
+
+
+def _token_prefix(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()[:16]
+
+
+async def test_list_bookings_by_telegram_returns_only_active_upcoming(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "BOT_SERVICE_TOKEN", SERVICE_TOKEN)
+    doctor, service = await _create_doctor_with_service(db_session)
+    now = datetime.now(UTC)
+
+    later_slot = await _create_slot(
+        db_session,
+        doctor.doctor_id,
+        start_time=now + timedelta(days=2),
+        room_number="101",
+    )
+    sooner_slot = await _create_slot(
+        db_session,
+        doctor.doctor_id,
+        start_time=now + timedelta(days=1),
+        room_number="102",
+    )
+    other_patient_slot = await _create_slot(
+        db_session,
+        doctor.doctor_id,
+        start_time=now + timedelta(days=3),
+        room_number="103",
+    )
+    cancelled_slot = await _create_slot(
+        db_session,
+        doctor.doctor_id,
+        start_time=now + timedelta(days=4),
+        room_number="104",
+    )
+
+    first = await client.post(
+        "/bookings",
+        json=_payload(later_slot.slot_id, service.service_id, telegram_id="123456"),
+    )
+    second = await client.post(
+        "/bookings",
+        json=_payload(sooner_slot.slot_id, service.service_id, telegram_id="123456"),
+    )
+    other = await client.post(
+        "/bookings",
+        json=_payload(
+            other_patient_slot.slot_id,
+            service.service_id,
+            telephone="+4915123456789",
+            telegram_id="999999",
+        ),
+    )
+    to_cancel = await client.post(
+        "/bookings",
+        json=_payload(cancelled_slot.slot_id, service.service_id, telegram_id="123456"),
+    )
+    assert all(r.status_code == 201 for r in (first, second, other, to_cancel))
+
+    cancel_res = await client.patch(
+        f"/bookings/{cancelled_slot.slot_id}/cancel",
+        json={
+            "telegram_id": "123456",
+            "cancel_token_prefix": _token_prefix(to_cancel.json()["cancel_token"]),
+        },
+        headers=SERVICE_HEADERS,
+    )
+    assert cancel_res.status_code == 200
+
+    # Add a past booked slot for the same patient directly in DB.
+    patient_id = first.json()["patient_id"]
+    past_slot = await _create_slot(
+        db_session,
+        doctor.doctor_id,
+        start_time=now - timedelta(hours=2),
+        room_number="105",
+        status=SlotStatus.BOOKED,
+    )
+    past_slot.patient_id = patient_id
+    past_slot.service_id = service.service_id
+    await db_session.commit()
+
+    response = await client.get("/bookings/by-telegram/123456", headers=SERVICE_HEADERS)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [item["slot_id"] for item in body] == [
+        sooner_slot.slot_id,
+        later_slot.slot_id,
+    ]
+    assert body[0]["doctor"]["name"] == "Ivan Ivanov"
+    assert body[0]["service"]["name"] == "Consultation"
+    assert body[0]["status"] == "booked"
+
+
+async def test_list_bookings_by_telegram_empty(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "BOT_SERVICE_TOKEN", SERVICE_TOKEN)
+    response = await client.get(
+        "/bookings/by-telegram/nonexistent_tg", headers=SERVICE_HEADERS
+    )
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"X-Service-Token": "wrong-token"}, [(b"x-service-token", b"\xe9")]],
+)
+async def test_list_bookings_by_telegram_requires_valid_service_token(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str] | list[tuple[bytes, bytes]],
+) -> None:
+    monkeypatch.setattr(settings, "BOT_SERVICE_TOKEN", SERVICE_TOKEN)
+    response = await client.get("/bookings/by-telegram/123456", headers=headers)
+
+    assert response.status_code == 401
+    assert _error(response) == {
+        "code": "unauthorized",
+        "message": "Invalid or missing service token",
+    }
+
+
+# --- PATCH /bookings/{slot_id}/cancel by telegram_id ---
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"X-Service-Token": "wrong-token"}, [(b"x-service-token", b"\xe9")]],
+)
+async def test_cancel_booking_by_telegram_requires_valid_service_token(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str] | list[tuple[bytes, bytes]],
+) -> None:
+    monkeypatch.setattr(settings, "BOT_SERVICE_TOKEN", SERVICE_TOKEN)
+    response = await client.patch(
+        "/bookings/1/cancel",
+        json={"telegram_id": "123456"},
+        headers=headers,
+    )
+
+    assert response.status_code == 401
+    assert _error(response) == {
+        "code": "unauthorized",
+        "message": "Invalid or missing service token",
+    }
+
+
+async def test_cancel_booking_by_telegram_success(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "BOT_SERVICE_TOKEN", SERVICE_TOKEN)
+    doctor, service = await _create_doctor_with_service(db_session)
+    slot = await _create_slot(db_session, doctor.doctor_id)
+    booked = await client.post(
+        "/bookings",
+        json=_payload(slot.slot_id, service.service_id, telegram_id="123456"),
+    )
+    assert booked.status_code == 201
+
+    response = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel",
+        json={
+            "telegram_id": "123456",
+            "cancel_token_prefix": _token_prefix(booked.json()["cancel_token"]),
+        },
+        headers=SERVICE_HEADERS,
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["slot_id"] == slot.slot_id
+    assert body["status"] == "free"
+
+    await db_session.refresh(slot)
+    assert slot.status == SlotStatus.FREE
+    assert slot.patient_id is None
+    assert slot.service_id is None
+    assert slot.cancel_token is None
+
+
+async def test_cancel_booking_by_telegram_rejects_missing_prefix_when_token_exists(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "BOT_SERVICE_TOKEN", SERVICE_TOKEN)
+    doctor, service = await _create_doctor_with_service(db_session)
+    slot = await _create_slot(db_session, doctor.doctor_id)
+    booked = await client.post(
+        "/bookings",
+        json=_payload(slot.slot_id, service.service_id, telegram_id="123456"),
+    )
+    assert booked.status_code == 201
+
+    response = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel",
+        json={"telegram_id": "123456"},
+        headers=SERVICE_HEADERS,
+    )
+
+    assert response.status_code == 409
+    assert _error(response) == {
+        "code": "slot_not_booked",
+        "message": "This booking is no longer active",
+    }
+    await db_session.refresh(slot)
+    assert slot.status == SlotStatus.BOOKED
+
+
+async def test_cancel_booking_by_telegram_with_matching_and_mismatched_token_prefix(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "BOT_SERVICE_TOKEN", SERVICE_TOKEN)
+    doctor, service = await _create_doctor_with_service(db_session)
+    slot = await _create_slot(db_session, doctor.doctor_id)
+    booked = await client.post(
+        "/bookings",
+        json=_payload(slot.slot_id, service.service_id, telegram_id="123456"),
+    )
+    assert booked.status_code == 201
+    cancel_token = booked.json()["cancel_token"]
+    valid_prefix = hashlib.sha256(cancel_token.encode()).hexdigest()[:16]
+
+    mismatch = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel",
+        json={"telegram_id": "123456", "cancel_token_prefix": "0" * 16},
+        headers=SERVICE_HEADERS,
+    )
+    assert mismatch.status_code == 409
+    assert _error(mismatch)["code"] == "slot_not_booked"
+
+    match = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel",
+        json={"telegram_id": "123456", "cancel_token_prefix": valid_prefix},
+        headers=SERVICE_HEADERS,
+    )
+    assert match.status_code == 200
+    assert match.json()["status"] == "free"
+
+
+async def test_cancel_booking_by_telegram_forbidden_for_other_user(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "BOT_SERVICE_TOKEN", SERVICE_TOKEN)
+    doctor, service = await _create_doctor_with_service(db_session)
+    slot = await _create_slot(db_session, doctor.doctor_id)
+    booked = await client.post(
+        "/bookings",
+        json=_payload(slot.slot_id, service.service_id, telegram_id="123456"),
+    )
+    assert booked.status_code == 201
+
+    response = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel",
+        json={"telegram_id": "999999"},
+        headers=SERVICE_HEADERS,
+    )
+
+    assert response.status_code == 403
+    assert _error(response) == {
+        "code": "booking_forbidden",
+        "message": "You can only cancel your own bookings",
+    }
+    await db_session.refresh(slot)
+    assert slot.status == SlotStatus.BOOKED
+    assert slot.patient_id is not None
+
+
+async def test_cancel_booking_by_telegram_repeated_returns_409(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "BOT_SERVICE_TOKEN", SERVICE_TOKEN)
+    doctor, service = await _create_doctor_with_service(db_session)
+    slot = await _create_slot(db_session, doctor.doctor_id)
+    booked = await client.post(
+        "/bookings",
+        json=_payload(slot.slot_id, service.service_id, telegram_id="123456"),
+    )
+    assert booked.status_code == 201
+
+    prefix = _token_prefix(booked.json()["cancel_token"])
+    first = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel",
+        json={"telegram_id": "123456", "cancel_token_prefix": prefix},
+        headers=SERVICE_HEADERS,
+    )
+    second = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel",
+        json={"telegram_id": "123456", "cancel_token_prefix": prefix},
+        headers=SERVICE_HEADERS,
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 409
+    assert _error(second) == {
+        "code": "slot_not_booked",
+        "message": "Slot is not booked",
+    }
+
+
+async def test_cancel_booking_by_telegram_not_found(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "BOT_SERVICE_TOKEN", SERVICE_TOKEN)
+    response = await client.patch(
+        "/bookings/999999/cancel",
+        json={"telegram_id": "123456"},
+        headers=SERVICE_HEADERS,
+    )
+
+    assert response.status_code == 404
+    assert _error(response) == {
+        "code": "slot_not_found",
+        "message": "Slot not found",
+    }
+
+
+async def test_cancel_booking_by_telegram_slot_in_past(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "BOT_SERVICE_TOKEN", SERVICE_TOKEN)
+    doctor, service = await _create_doctor_with_service(db_session)
+    patient = Patient(name="Anna Ivanova", telephone=PHONE, telegram_id="123456")
+    db_session.add(patient)
+    await db_session.flush()
+    slot = await _create_slot(
+        db_session,
+        doctor.doctor_id,
+        start_time=datetime.now(UTC) - timedelta(hours=1),
+        status=SlotStatus.BOOKED,
+    )
+    slot.patient_id = patient.patient_id
+    slot.service_id = service.service_id
+    slot.cancel_token = "past-tg-slot-token"
+    await db_session.commit()
+
+    response = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel",
+        json={
+            "telegram_id": "123456",
+            "cancel_token_prefix": _token_prefix("past-tg-slot-token"),
+        },
+        headers=SERVICE_HEADERS,
+    )
+
+    assert response.status_code == 422
+    assert _error(response) == {
+        "code": "slot_in_past",
+        "message": "Cannot cancel a booking in the past",
+    }
+    await db_session.refresh(slot)
+    assert slot.status == SlotStatus.BOOKED
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"telegram_id": "   "},
+        {"cancel_token": "tok", "telegram_id": "123456"},
+        {"cancel_token": "tok", "cancel_token_prefix": "0123456789abcdef"},
+        {"telegram_id": "123456", "cancel_token_prefix": "   0123456   "},
+        {"telegram_id": "123456", "cancel_token_prefix": "é" * 16},
+        {"telegram_id": "123456", "cancel_token_prefix": "zzzzzzzz"},
+    ],
+)
+async def test_cancel_booking_invalid_mixed_or_blank_payload(
+    client: AsyncClient, payload: dict
+) -> None:
+    response = await client.patch("/bookings/1/cancel", json=payload)
+
+    assert response.status_code == 422
+    assert isinstance(response.json()["detail"], list)
+
+
+async def test_cancel_booking_non_ascii_cancel_token_returns_404(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    doctor, service = await _create_doctor_with_service(db_session)
+    slot = await _create_slot(db_session, doctor.doctor_id)
+    booked = await client.post(
+        "/bookings", json=_payload(slot.slot_id, service.service_id)
+    )
+    assert booked.status_code == 201
+
+    response = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel", json={"cancel_token": "tóken"}
+    )
+
+    assert response.status_code == 404
+    assert _error(response) == {
+        "code": "slot_not_found",
+        "message": "Slot not found",
+    }
+
+
+async def test_list_bookings_by_telegram_backfills_missing_cancel_token(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "BOT_SERVICE_TOKEN", SERVICE_TOKEN)
+    doctor, service = await _create_doctor_with_service(db_session)
+    patient = Patient(name="Anna Ivanova", telephone=PHONE, telegram_id="123456")
+    db_session.add(patient)
+    await db_session.flush()
+    slot = await _create_slot(
+        db_session,
+        doctor.doctor_id,
+        status=SlotStatus.BOOKED,
+    )
+    slot.patient_id = patient.patient_id
+    slot.service_id = service.service_id
+    slot.cancel_token = None
+    await db_session.commit()
+
+    # Without a prefix, cancellation is rejected even for a legacy tokenless slot.
+    rejected = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel",
+        json={"telegram_id": "123456"},
+        headers=SERVICE_HEADERS,
+    )
+    assert rejected.status_code == 409
+
+    # Listing via /by-telegram backfills a cancel_token so the bot can cancel it safely.
+    listed = await client.get("/bookings/by-telegram/123456", headers=SERVICE_HEADERS)
+    assert listed.status_code == 200
+    token = listed.json()[0]["cancel_token"]
+    assert isinstance(token, str) and len(token) >= 32
+
+    cancelled = await client.patch(
+        f"/bookings/{slot.slot_id}/cancel",
+        json={"telegram_id": "123456", "cancel_token_prefix": _token_prefix(token)},
+        headers=SERVICE_HEADERS,
+    )
+    assert cancelled.status_code == 200
+    assert cancelled.json()["status"] == "free"
