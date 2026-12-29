@@ -7,14 +7,17 @@ from functools import partial
 from zoneinfo import ZoneInfo
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
     Message,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
 
 from appointment_booking.bot.api_client import (
@@ -54,6 +57,12 @@ SESSION_EXPIRED_TEXT = (
 )
 BOOKING_IN_PROGRESS_TEXT = "Booking is being processed. Please wait..."
 OUTDATED_MENU_TEXT = "This menu is outdated. Please use the latest message."
+SHARE_CONTACT_BUTTON_TEXT = "Share phone number"
+SHARE_CONTACT_PROMPT_TEXT = (
+    "Tap the button below to share your phone number, or type it manually "
+    "in international E.164 format (e.g., +905551234567)."
+)
+PHONE_RECEIVED_TEXT = "Phone number received."
 
 
 class PageNavigationTracker:
@@ -316,6 +325,21 @@ def build_confirm_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def build_share_contact_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(
+                    text=SHARE_CONTACT_BUTTON_TEXT,
+                    request_contact=True,
+                )
+            ]
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+    )
+
+
 async def _render_slots_page(
     message: Message,
     api_client: BookingApiClient,
@@ -429,6 +453,13 @@ async def cmd_start(
             nav_tracker.invalidate_chat(message.chat.id)
         await state.clear()
         try:
+            await message.answer(
+                "Starting a new booking.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+        except TelegramAPIError:
+            pass
+        try:
             items = await api_client.get_doctors_page(
                 limit=DOCTORS_PER_PAGE + 1,
                 offset=0,
@@ -471,23 +502,24 @@ async def cmd_cancel(
     user_locks: UserLockManager | None = None,
 ) -> None:
     user_key = _get_message_user_key(message)
-    if user_locks is not None:
-        async with user_locks.lock(user_key):
-            if in_flight_bookings is not None and user_key in in_flight_bookings:
-                await message.answer(BOOKING_IN_PROGRESS_TEXT)
-                return
-            if nav_tracker is not None:
-                nav_tracker.invalidate_chat(message.chat.id)
-            await state.clear()
-    else:
+
+    async def _run_cancel() -> None:
         if in_flight_bookings is not None and user_key in in_flight_bookings:
             await message.answer(BOOKING_IN_PROGRESS_TEXT)
             return
         if nav_tracker is not None:
             nav_tracker.invalidate_chat(message.chat.id)
         await state.clear()
+        await message.answer(
+            "Booking cancelled. Send /start to begin again.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
 
-    await message.answer("Booking cancelled. Send /start to begin again.")
+    if user_locks is not None:
+        async with user_locks.lock(user_key):
+            await _run_cancel()
+    else:
+        await _run_cancel()
 
 
 async def on_doctors_page(
@@ -943,6 +975,106 @@ async def on_name_entered(
             confirm_message_id=None,
         )
         await state.set_state(BookingStates.entering_phone)
+        try:
+            await message.answer(
+                SHARE_CONTACT_PROMPT_TEXT,
+                reply_markup=build_share_contact_keyboard(),
+            )
+        except TelegramAPIError:
+            pass
+
+    if user_locks is not None:
+        async with user_locks.lock(user_key):
+            await _run()
+    else:
+        await _run()
+
+
+async def _proceed_with_phone(
+    message: Message,
+    state: FSMContext,
+    normalized_phone: str,
+) -> None:
+    data = await state.get_data()
+    snapshot = {
+        "doctor_id": data.get("doctor_id"),
+        "doctor_label": data.get("doctor_label", "N/A"),
+        "service_id": data.get("service_id"),
+        "service_label": data.get("service_label", "N/A"),
+        "slot_id": data.get("slot_id"),
+        "slot_label": data.get("slot_label", "N/A"),
+        "patient_name": data.get("patient_name"),
+        "telephone": normalized_phone,
+    }
+    summary = (
+        "Please review your appointment details:\n\n"
+        f"Doctor: {snapshot['doctor_label']}\n"
+        f"Service: {snapshot['service_label']}\n"
+        f"Time: {snapshot['slot_label']}\n"
+        f"Patient: {snapshot['patient_name'] or 'N/A'}\n"
+        f"Phone: {normalized_phone}"
+    )
+    sent = await message.answer(summary, reply_markup=build_confirm_keyboard())
+    sent_id = _extract_message_id(sent)
+    await state.update_data(
+        telephone=normalized_phone,
+        flow_message_id=sent_id,
+        confirm_message_id=sent_id,
+        confirm_snapshot=snapshot,
+    )
+    await state.set_state(BookingStates.confirming)
+    try:
+        await message.answer(
+            f"{PHONE_RECEIVED_TEXT} ({normalized_phone})",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+    except TelegramAPIError:
+        pass
+
+
+async def on_contact_entered(
+    message: Message,
+    state: FSMContext,
+    *,
+    user_locks: UserLockManager | None = None,
+) -> None:
+    user_key = _get_message_user_key(message)
+
+    async def _run() -> None:
+        if await state.get_state() != BookingStates.entering_phone.state:
+            return
+
+        contact = message.contact
+        if (
+            contact is None
+            or contact.user_id is None
+            or message.from_user is None
+            or contact.user_id != message.from_user.id
+        ):
+            await message.answer(
+                "You can only share your own phone number. "
+                "Please tap the button below to share your own contact or enter "
+                "your phone number manually in international E.164 format "
+                "(e.g., +905551234567).",
+                reply_markup=build_share_contact_keyboard(),
+            )
+            return
+
+        raw_phone = contact.phone_number.strip()
+        if raw_phone and raw_phone[0].isdigit():
+            raw_phone = f"+{raw_phone}"
+
+        normalized_phone = normalize_telephone(raw_phone)
+        if normalized_phone is None:
+            await message.answer(
+                "The shared phone number could not be validated. "
+                "Please enter a valid phone number in international E.164 format "
+                "(e.g., +905551234567).",
+                reply_markup=build_share_contact_keyboard(),
+            )
+            return
+
+        await _proceed_with_phone(message, state, normalized_phone)
 
     if user_locks is not None:
         async with user_locks.lock(user_key):
@@ -972,34 +1104,7 @@ async def on_phone_entered(
             await state.update_data(flow_message_id=_extract_message_id(sent))
             return
 
-        data = await state.get_data()
-        snapshot = {
-            "doctor_id": data.get("doctor_id"),
-            "doctor_label": data.get("doctor_label", "N/A"),
-            "service_id": data.get("service_id"),
-            "service_label": data.get("service_label", "N/A"),
-            "slot_id": data.get("slot_id"),
-            "slot_label": data.get("slot_label", "N/A"),
-            "patient_name": data.get("patient_name"),
-            "telephone": normalized_phone,
-        }
-        summary = (
-            "Please review your appointment details:\n\n"
-            f"Doctor: {snapshot['doctor_label']}\n"
-            f"Service: {snapshot['service_label']}\n"
-            f"Time: {snapshot['slot_label']}\n"
-            f"Patient: {snapshot['patient_name'] or 'N/A'}\n"
-            f"Phone: {normalized_phone}"
-        )
-        sent = await message.answer(summary, reply_markup=build_confirm_keyboard())
-        sent_id = _extract_message_id(sent)
-        await state.update_data(
-            telephone=normalized_phone,
-            flow_message_id=sent_id,
-            confirm_message_id=sent_id,
-            confirm_snapshot=snapshot,
-        )
-        await state.set_state(BookingStates.confirming)
+        await _proceed_with_phone(message, state, normalized_phone)
 
     if user_locks is not None:
         async with user_locks.lock(user_key):
@@ -1091,17 +1196,35 @@ async def on_booking_confirm(
             booking = await api_client.create_booking(payload)
         except BookingConflictError as exc:
             if exc.error_code == "patient_telegram_conflict":
-                await state.update_data(
-                    confirm_message_id=None,
-                    flow_message_id=callback.message.message_id,
-                )
-                await state.set_state(BookingStates.entering_phone)
-                await _safe_edit_text(
-                    callback.message,
-                    "This Telegram account is already linked to another phone number. "
-                    "Please enter your registered phone number or cancel:",
-                    reply_markup=build_back_cancel_keyboard(),
-                )
+
+                async def _recover_telegram_conflict() -> None:
+                    await state.update_data(
+                        confirm_message_id=None,
+                        flow_message_id=callback.message.message_id,
+                    )
+                    await state.set_state(BookingStates.entering_phone)
+                    try:
+                        await _safe_edit_text(
+                            callback.message,
+                            "This Telegram account is already linked to another phone "
+                            "number. Please enter your registered phone number "
+                            "or cancel:",
+                            reply_markup=build_back_cancel_keyboard(),
+                        )
+                    finally:
+                        try:
+                            await callback.message.answer(
+                                SHARE_CONTACT_PROMPT_TEXT,
+                                reply_markup=build_share_contact_keyboard(),
+                            )
+                        except TelegramAPIError:
+                            pass
+
+                if user_locks is not None:
+                    async with user_locks.lock(user_key):
+                        await _recover_telegram_conflict()
+                else:
+                    await _recover_telegram_conflict()
                 return
 
             await state.update_data(
@@ -1195,7 +1318,18 @@ async def on_booking_confirm(
                 callback.message, confirmation_text, reply_markup=None
             )
         except TelegramBadRequest:
-            await callback.message.answer(confirmation_text)
+            await callback.message.answer(
+                confirmation_text,
+                reply_markup=ReplyKeyboardRemove(),
+            )
+        else:
+            try:
+                await callback.message.answer(
+                    "Your appointment is confirmed!",
+                    reply_markup=ReplyKeyboardRemove(),
+                )
+            except TelegramAPIError:
+                pass
     finally:
         in_flight_bookings.discard(user_key)
 
@@ -1219,12 +1353,12 @@ async def on_booking_cancel(
 
     await callback.answer()
 
-    async def _finalize_cancel() -> bool:
+    async def _run_cancel() -> None:
         if in_flight_bookings is not None and user_key in in_flight_bookings:
-            return False
+            return
         current_state = await state.get_state()
         if current_state is None:
-            return False
+            return
         data = await state.get_data()
         expected_msg_id = data.get("flow_message_id")
         if current_state == BookingStates.confirming.state:
@@ -1235,26 +1369,30 @@ async def on_booking_cancel(
             isinstance(expected_msg_id, int)
             and callback.message.message_id != expected_msg_id
         ):
-            return False
+            return
         if nav_tracker is not None:
             nav_tracker.invalidate_chat(callback.message.chat.id)
         await state.clear()
-        return True
+        try:
+            await _safe_edit_text(
+                callback.message,
+                "Booking cancelled. Send /start to begin again.",
+                reply_markup=None,
+            )
+        finally:
+            try:
+                await callback.message.answer(
+                    "Booking cancelled.",
+                    reply_markup=ReplyKeyboardRemove(),
+                )
+            except TelegramAPIError:
+                pass
 
     if user_locks is not None:
         async with user_locks.lock(user_key):
-            cancelled = await _finalize_cancel()
+            await _run_cancel()
     else:
-        cancelled = await _finalize_cancel()
-
-    if not cancelled:
-        return
-
-    await _safe_edit_text(
-        callback.message,
-        "Booking cancelled. Send /start to begin again.",
-        reply_markup=None,
-    )
+        await _run_cancel()
 
 
 async def on_booking_back(
@@ -1264,6 +1402,7 @@ async def on_booking_back(
     *,
     nav_tracker: PageNavigationTracker,
     in_flight_bookings: set[int] | None = None,
+    user_locks: UserLockManager | None = None,
 ) -> None:
     if not isinstance(callback.message, Message):
         await callback.answer()
@@ -1302,30 +1441,76 @@ async def on_booking_back(
             return
 
         if current_state == BookingStates.confirming.state:
-            await state.update_data(
-                confirm_message_id=None,
-                flow_message_id=callback.message.message_id,
-            )
-            await state.set_state(BookingStates.entering_phone)
-            await _safe_edit_text(
-                callback.message,
-                "Please enter your phone number in international format "
-                "(e.g., +905551234567):",
-                reply_markup=build_back_cancel_keyboard(),
-            )
+
+            async def _back_to_phone() -> None:
+                if not nav_tracker.is_latest(message_key, request_token):
+                    return
+                if in_flight_bookings is not None and user_key in in_flight_bookings:
+                    return
+                if await state.get_state() != BookingStates.confirming.state:
+                    return
+                await state.update_data(
+                    confirm_message_id=None,
+                    flow_message_id=callback.message.message_id,
+                )
+                await state.set_state(BookingStates.entering_phone)
+                try:
+                    await _safe_edit_text(
+                        callback.message,
+                        "Please enter your phone number in international format "
+                        "(e.g., +905551234567):",
+                        reply_markup=build_back_cancel_keyboard(),
+                    )
+                finally:
+                    try:
+                        await callback.message.answer(
+                            SHARE_CONTACT_PROMPT_TEXT,
+                            reply_markup=build_share_contact_keyboard(),
+                        )
+                    except TelegramAPIError:
+                        pass
+
+            if user_locks is not None:
+                async with user_locks.lock(user_key):
+                    await _back_to_phone()
+            else:
+                await _back_to_phone()
             return
 
         if current_state == BookingStates.entering_phone.state:
-            await state.update_data(
-                confirm_message_id=None,
-                flow_message_id=callback.message.message_id,
-            )
-            await state.set_state(BookingStates.entering_name)
-            await _safe_edit_text(
-                callback.message,
-                "Please enter your full name:",
-                reply_markup=build_back_cancel_keyboard(),
-            )
+
+            async def _back_to_name() -> None:
+                if not nav_tracker.is_latest(message_key, request_token):
+                    return
+                if in_flight_bookings is not None and user_key in in_flight_bookings:
+                    return
+                if await state.get_state() != BookingStates.entering_phone.state:
+                    return
+                await state.update_data(
+                    confirm_message_id=None,
+                    flow_message_id=callback.message.message_id,
+                )
+                await state.set_state(BookingStates.entering_name)
+                try:
+                    await _safe_edit_text(
+                        callback.message,
+                        "Please enter your full name:",
+                        reply_markup=build_back_cancel_keyboard(),
+                    )
+                finally:
+                    try:
+                        await callback.message.answer(
+                            "Returning to name entry.",
+                            reply_markup=ReplyKeyboardRemove(),
+                        )
+                    except TelegramAPIError:
+                        pass
+
+            if user_locks is not None:
+                async with user_locks.lock(user_key):
+                    await _back_to_name()
+            else:
+                await _back_to_name()
             return
 
         if current_state == BookingStates.entering_name.state:
@@ -1461,6 +1646,11 @@ def build_booking_router() -> Router:
         BookingStates.entering_name,
     )
     router.message.register(
+        partial(on_contact_entered, user_locks=user_locks),
+        BookingStates.entering_phone,
+        F.contact,
+    )
+    router.message.register(
         partial(on_phone_entered, user_locks=user_locks),
         BookingStates.entering_phone,
     )
@@ -1518,6 +1708,7 @@ def build_booking_router() -> Router:
             on_booking_back,
             nav_tracker=nav_tracker,
             in_flight_bookings=in_flight_bookings,
+            user_locks=user_locks,
         ),
         F.data == ACTION_BACK,
     )
