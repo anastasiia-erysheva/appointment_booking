@@ -143,6 +143,15 @@ class Slot(Base):
         nullable=False,
     )
     cancel_token: Mapped[str | None] = mapped_column(String, nullable=True)
+    booked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    reminder_24h_sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    reminder_2h_sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     doctor: Mapped["Doctor"] = relationship(back_populates="slots")
     service: Mapped["Service | None"] = relationship(back_populates="slots")
