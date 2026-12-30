@@ -11,6 +11,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_DOCTORS_PAGE_SIZE = 100
 
 
+class ClinicMeta(BaseModel):
+    clinic_timezone: str
+
+
 class Doctor(BaseModel):
     doctor_id: int
     name: str
@@ -428,6 +432,33 @@ class BookingApiClient:
             logger.warning(
                 "Invalid response payload from PATCH /bookings/%s/cancel: %s",
                 slot_id,
+                exc,
+            )
+            raise ApiClientError(
+                "Received an unexpected response from the backend."
+            ) from exc
+
+    async def get_clinic_timezone(self) -> str:
+        try:
+            response = await self._client.get("/meta")
+            response.raise_for_status()
+            meta = ClinicMeta.model_validate(response.json())
+            tz_name = meta.clinic_timezone.strip()
+            if not tz_name:
+                raise ValueError("clinic_timezone must not be empty")
+            return tz_name
+        except httpx.HTTPStatusError as exc:
+            logger.warning(
+                "Backend returned HTTP %s for GET /meta",
+                exc.response.status_code,
+            )
+            raise ApiClientError("Backend service returned an error.") from exc
+        except httpx.RequestError as exc:
+            logger.warning("Network error while calling GET /meta: %s", exc)
+            raise ApiClientError("Unable to reach the backend service.") from exc
+        except (ValueError, ValidationError) as exc:
+            logger.warning(
+                "Invalid response payload from GET /meta: %s",
                 exc,
             )
             raise ApiClientError(

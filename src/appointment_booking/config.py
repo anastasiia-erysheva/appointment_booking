@@ -1,5 +1,5 @@
 from urllib.parse import urlsplit
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -22,6 +22,20 @@ class Settings(BaseSettings):
 
     CLINIC_TIMEZONE: str = "Europe/Moscow"
     REDIS_URL: str = "redis://localhost:6379/0"
+
+    @field_validator("CLINIC_TIMEZONE")
+    @classmethod
+    def validate_clinic_timezone(cls, value: str) -> str:
+        tz_name = value.strip()
+        if not tz_name:
+            raise ValueError("CLINIC_TIMEZONE must not be empty")
+        try:
+            ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(
+                f"CLINIC_TIMEZONE must be a valid IANA timezone name, got: {tz_name!r}"
+            ) from exc
+        return tz_name
 
     @field_validator("REDIS_URL")
     @classmethod
