@@ -14,8 +14,12 @@ dependencies = [
     "httpx>=0.29.0",
     "itsdangerous>=2.2.0",
     "pydantic-settings>=2.16.3",
+    "redis>=8.2.1",
     "sqladmin>=0.32.0",
     "sqlalchemy[asyncio]>=2.1.8",
+    "taskiq>=0.13.0",
+    "taskiq-fastapi>=0.5.0",
+    "taskiq-redis>=1.2.4",
     "tzdata>=2026.6",
     "uvicorn>=0.54.0",
 ]
