@@ -7,6 +7,7 @@ from sqladmin import Admin, ModelView
 from sqladmin.authentication import AuthenticationBackend
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.orm.attributes import flag_modified
 from starlette.requests import Request
 from wtforms import ValidationError
 
@@ -151,7 +152,12 @@ class SlotAdmin(ModelView, model=Slot):
         Slot.end_time,
         Slot.status,
     ]
-    form_excluded_columns = [Slot.cancel_token]
+    form_excluded_columns = [
+        Slot.cancel_token,
+        Slot.booked_at,
+        Slot.reminder_24h_sent_at,
+        Slot.reminder_2h_sent_at,
+    ]
     name = "Slot"
     name_plural = "Slots"
     icon = "fa-solid fa-calendar-check"
@@ -180,6 +186,18 @@ class SlotAdmin(ModelView, model=Slot):
         return data
 
     @staticmethod
+    def _extract_patient_id(patient: Any) -> int | None:
+        if patient is None or isinstance(patient, bool):
+            return None
+        if isinstance(patient, int):
+            return patient
+        if isinstance(patient, str):
+            stripped = patient.strip()
+            return int(stripped) if stripped.isdigit() else None
+        patient_id = getattr(patient, "patient_id", None)
+        return patient_id if isinstance(patient_id, int) else None
+
+    @staticmethod
     def _normalize_status(raw_status: Any) -> SlotStatus | None:
         if isinstance(raw_status, SlotStatus):
             return raw_status
@@ -205,6 +223,8 @@ class SlotAdmin(ModelView, model=Slot):
                     raise ValidationError("Room number cannot be empty.")
                 data["room_number"] = normalized_room
                 model.room_number = normalized_room
+
+        prev_start_time = None if is_created else model.start_time
 
         for field in ("start_time", "end_time"):
             dt = data.get(field)
@@ -237,13 +257,25 @@ class SlotAdmin(ModelView, model=Slot):
                 )
             prev_status = None if is_created else model.status
             prev_patient_id = None if is_created else model.patient_id
-            new_patient_id = getattr(patient, "patient_id", None)
-            if (
+            new_patient_id = self._extract_patient_id(patient)
+            is_new_booking = (
                 not model.cancel_token
                 or prev_status != SlotStatus.BOOKED
                 or new_patient_id != prev_patient_id
-            ):
+            )
+            if is_new_booking:
                 model.cancel_token = secrets.token_urlsafe(32)
+                model.booked_at = datetime.now(UTC)
+                model.reminder_24h_sent_at = None
+                model.reminder_2h_sent_at = None
+                flag_modified(model, "reminder_24h_sent_at")
+                flag_modified(model, "reminder_2h_sent_at")
+            elif prev_start_time != start_time:
+                model.booked_at = datetime.now(UTC)
+                model.reminder_24h_sent_at = None
+                model.reminder_2h_sent_at = None
+                flag_modified(model, "reminder_24h_sent_at")
+                flag_modified(model, "reminder_2h_sent_at")
             data["status"] = SlotStatus.BOOKED.name
             model.status = SlotStatus.BOOKED
         else:
@@ -263,6 +295,9 @@ class SlotAdmin(ModelView, model=Slot):
             model.service_id = None
             if prev_has_patient:
                 model.cancel_token = None
+            model.booked_at = None
+            model.reminder_24h_sent_at = None
+            model.reminder_2h_sent_at = None
 
     _OVERLAP_ERROR_MESSAGES: dict[str, str] = {
         "excl_slot_doctor_overlap": "Doctor already has a slot during this time.",

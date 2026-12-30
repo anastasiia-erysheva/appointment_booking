@@ -279,6 +279,9 @@ async def create_booking(
         slot.service_id = payload.service_id
         slot.status = SlotStatus.BOOKED
         slot.cancel_token = secrets.token_urlsafe(32)
+        slot.booked_at = datetime.now(UTC)
+        slot.reminder_24h_sent_at = None
+        slot.reminder_2h_sent_at = None
         await session.commit()
     except IntegrityError as exc:
         await session.rollback()
@@ -448,6 +451,9 @@ async def cancel_booking(
         slot.status = SlotStatus.FREE
         slot.patient_id = None
         slot.service_id = None
+        slot.booked_at = None
+        slot.reminder_24h_sent_at = None
+        slot.reminder_2h_sent_at = None
         if payload.telegram_id is not None:
             slot.cancel_token = None
         await session.commit()

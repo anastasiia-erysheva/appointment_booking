@@ -1,5 +1,6 @@
 import taskiq_fastapi
-from taskiq import AsyncBroker, InMemoryBroker
+from taskiq import AsyncBroker, InMemoryBroker, TaskiqScheduler
+from taskiq.schedule_sources import LabelScheduleSource
 from taskiq_redis import ListQueueBroker, RedisAsyncResultBackend
 
 from appointment_booking.config import settings
@@ -23,5 +24,13 @@ def create_broker(
     return ListQueueBroker(url=url).with_result_backend(result_backend)
 
 
+def create_scheduler(target_broker: AsyncBroker) -> TaskiqScheduler:
+    return TaskiqScheduler(
+        broker=target_broker,
+        sources=[LabelScheduleSource(target_broker)],
+    )
+
+
 broker = create_broker()
+scheduler = create_scheduler(broker)
 taskiq_fastapi.init(broker, "main:app")
