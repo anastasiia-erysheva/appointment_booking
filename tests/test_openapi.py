@@ -14,6 +14,7 @@ EXPECTED_OPERATION_IDS = {
     ("get", "/bookings/by-telegram/{telegram_id}"): "listBookingsByTelegram",
     ("patch", "/bookings/{slot_id}/cancel"): "cancelBooking",
     ("get", "/ping"): "ping",
+    ("get", "/meta"): "getMeta",
 }
 
 
