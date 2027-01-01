@@ -1,0 +1,30 @@
+# Git & CI
+.git
+.github
+.gitignore
+
+# Virtual environments & caches
+.venv
+venv
+ENV
+__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.ruff_cache
+
+# Secrets & local env files
+.env
+.env.*
+
+# Tests & local docs/rules
+tests
+GEMINI.md
+*.md
+
+# IDE & Docker files
+.idea
+.vscode
+Dockerfile
+.dockerignore
+docker-compose*.yml
